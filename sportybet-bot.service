@@ -1,0 +1,19 @@
+[Unit]
+Description=SportyBet Interactive Telegram Bot
+After=network.target
+
+[Service]
+# Replace 'ubuntu' with your actual Linux username if different
+User=ubuntu
+# The directory where your project lives on the server
+WorkingDirectory=/home/ubuntu/sportybet_real_football_acca
+# The command to start the bot
+ExecStart=/home/ubuntu/sportybet_real_football_acca/.venv/bin/python -m src.interactive_bot
+# Restart automatically if it crashes
+Restart=always
+RestartSec=5
+# Environment variables
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

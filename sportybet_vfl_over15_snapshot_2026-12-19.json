@@ -1,0 +1,40 @@
+{
+  "source": "https://www.sportybet.com/ng/m/sport/vFootball/today/?marketId=1&sort=0&source=sport_menu",
+  "scope": "Public upcoming VFootball fixtures; 1.5 global total line; observed market prices only",
+  "timezone_note": "Displayed times; timezone not independently confirmed. Prices are a point-in-time snapshot, not a live feed.",
+  "observations": [
+    {
+      "away": "LEE",
+      "date_displayed": "19/12/2026",
+      "display_id": "47765",
+      "home": "ARS",
+      "league": "England - Virtual",
+      "line": 1.5,
+      "over_odds": 1.21,
+      "time_displayed": "04:48",
+      "under_odds": 4.62
+    },
+    {
+      "away": "SUN",
+      "date_displayed": "19/12/2026",
+      "display_id": "47764",
+      "home": "BHA",
+      "league": "England - Virtual",
+      "line": 1.5,
+      "over_odds": 1.27,
+      "time_displayed": "04:48",
+      "under_odds": 3.97
+    },
+    {
+      "away": "FUL",
+      "date_displayed": "19/12/2026",
+      "display_id": "44553",
+      "home": "CHE",
+      "league": "England - Virtual",
+      "line": 1.5,
+      "over_odds": 1.18,
+      "time_displayed": "04:48",
+      "under_odds": 5.21
+    }
+  ]
+}

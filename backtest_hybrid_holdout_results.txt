@@ -1,0 +1,64 @@
+Synthetic tests passed: V1 parity, same-day isolation, target-score independence, holdout isolation and scoring.
+Hybrid synthetic tests passed: frozen blend, unchanged V1 1X2/DC, equal samples, same-day isolation, target independence, end cutoff.
+FROZEN MODEL: Over 1.5 = 0.5*V1 + 0.5*smoothed prior league frequency; 1X2/DC = V1.
+Holdout window: 2026-07-01 to 2026-12-14 (exclusive); earlier holdout days update history only after that day is scored.
+SHA256 backtest_hybrid_holdout.py: 26df1b2a0df2d6bdef675610a708c0d89aa8d982f0797b70833675c8ad59fa17
+SHA256 backtest_poisson_v1.py: 9b7d35c2bc94a89ea22fc912211a7c341b7444bb40a63aa88b14003f5fd1b105
+SHA256 model.py: 2f795b21c96a581e4d0fc69f305c9112ef8398111bcde47ccb667d3406fa5d15
+SHA256 fixture_identity.py: f6568892edfd580fb85f4fe7314dfd5bd55789973ae2aefd57d334d67aea424a
+Total historical rows: 19438 | Raw holdout rows in window: 2851
+History audit: {'unsupported competition': 125}
+Usable pre-holdout rows: 16462
+Usable holdout rows: 2851
+Latest usable date: 2026-12-09
+Development baseline reproduction: PASS
+Holdout targets: 2851 | Scored: 2578 | Skipped: 273 | Coverage: 90.42%
+
+MODEL | O15 BRIER | O15 LOGLOSS | O15 ECE | 1X2 BRIER | 1X2 LOGLOSS | 1X2 ACC
+v1         0.167153 0.517123 0.036758 0.608722 1.017941 50.04%
+league     0.166683 0.515710 0.031316 0.646617 1.068726 44.49%
+hybrid     0.164990 0.510754 0.021069 0.608722 1.017941 50.04%
+
+LEAGUE | SCORED/TARGET | O15 HYBRID/V1/LEAGUE LOGLOSS | 1X2 V1/LEAGUE LOGLOSS
+2. Bundesliga                  104/126 0.522657/0.525584/0.530078 1.044774/1.050273
+Bundesliga                     94/108 0.464881/0.478505/0.473390 0.966909/1.049291
+Championship                   222/240 0.553071/0.575942/0.546276 1.108796/1.076757
+Eredivisie                     124/134 0.397362/0.396158/0.401409 1.074544/1.111689
+Jupiler Pro League             107/117 0.520419/0.537599/0.512292 0.939763/1.050796
+League One                     179/204 0.505049/0.498451/0.525276 1.100143/1.091655
+League Two                     190/213 0.525199/0.527525/0.542819 1.093298/1.073369
+Ligue 1                        107/117 0.521141/0.529257/0.521614 0.969980/1.053625
+Ligue 2                        111/126 0.609383/0.638123/0.602349 1.044645/1.074515
+National League                229/255 0.436736/0.434508/0.445271 0.997520/1.039555
+Premier League                 131/140 0.492712/0.492636/0.499348 1.057719/1.092494
+Premiership                    96/101 0.481770/0.495966/0.473942 0.989912/1.074919
+Primeira Liga                  107/116 0.582297/0.602392/0.575698 0.914551/1.071981
+Primera Division               138/152 0.529030/0.525058/0.543581 0.934805/1.087177
+Segunda Division               168/187 0.562400/0.565352/0.573248 1.009686/1.058365
+Serie A                        140/140 0.477624/0.475599/0.483859 0.909488/1.053669
+Serie B                        140/160 0.508648/0.523423/0.502948 1.112802/1.086635
+Super League                   79/89 0.514443/0.521098/0.515032 0.901496/1.034391
+Super Lig                      112/126 0.517966/0.513477/0.531570 0.959904/1.056881
+
+O15 CALIBRATION | MODEL | BIN | N | MEAN P | ACTUAL RATE
+v1         0.2-0.3     2 29.47% 100.00%
+v1         0.3-0.4    10 35.54% 80.00%
+v1         0.4-0.5    20 45.73% 45.00%
+v1         0.5-0.6    60 56.21% 71.67%
+v1         0.6-0.7   327 66.41% 73.70%
+v1         0.7-0.8  1003 75.54% 77.77%
+v1         0.8-0.9  1011 84.28% 82.10%
+v1         0.9-1.0   145 92.55% 84.83%
+league     0.6-0.7   178 69.41% 71.91%
+league     0.7-0.8  1822 74.47% 78.32%
+league     0.8-0.9   578 82.16% 83.22%
+hybrid     0.5-0.6    28 56.10% 57.14%
+hybrid     0.6-0.7   217 67.37% 74.19%
+hybrid     0.7-0.8  1563 75.50% 77.22%
+hybrid     0.8-0.9   770 83.08% 84.68%
+
+PREDECLARED DESCRIPTIVE CHECK: PASS
+Rule: hybrid Over 1.5 must beat BOTH V1 and league on BOTH log loss and Brier. No significance claim or automatic promotion.
+1X2 and double chance: unchanged V1 by construction.
+
+READ ONLY: no source/database edits, no live requests. Historical scores assumed available by following day; no historical odds or profit simulation. Do not retune using this holdout and call it independent.

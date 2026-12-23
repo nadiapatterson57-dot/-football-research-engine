@@ -1,0 +1,402 @@
+import typer
+from rich.console import Console
+from rich.table import Table
+from rich.panel import Panel
+
+from .collector import collect
+from .model import analyse
+from .acca import build
+from .db import connect
+from .history_football_data_org import (
+    import_all as import_fdorg_all,
+    DEFAULT_COMPETITIONS,
+    DEFAULT_SEASONS,
+)
+from .history_csv import import_all_csvs
+
+app = typer.Typer(help="SportyBet real-football prediction engine")
+console = Console()
+
+
+def _parse_day(day_str):
+    """Shared --day parser. Returns (day_offset_or_None, label)."""
+    d = (day_str or "").strip().lower()
+    if d in ("all", "", "default"):
+        return None, "all upcoming"
+    if d == "today":
+        return 0, "today only"
+    if d == "tomorrow":
+        return 1, "tomorrow only"
+    try:
+        n = int(d)
+        return n, f"day +{n}"
+    except ValueError:
+        console.print(
+            f"[red]Invalid --day value:[/red] {day_str!r}. "
+            "Use 'today', 'tomorrow', 'all', or an integer."
+        )
+        raise typer.Exit(1)
+
+
+@app.command()
+def collect_fixtures(
+    day: str = typer.Option(
+        "all", "--day", "-d",
+        help="Which day: 'today', 'tomorrow', 'all', or an integer offset.",
+    ),
+):
+    """Fetch upcoming real football fixtures and odds."""
+    day_offset, label = _parse_day(day)
+    try:
+        r = collect(day_offset=day_offset)
+    except Exception as e:
+        console.print(f"[red]Collector error:[/red] {e}")
+        raise typer.Exit(1)
+    console.print(Panel(
+        f"Mode:    {label}\n"
+        f"Window:  {r['window_lo']}  →  {r['window_hi']}\n"
+        f"Fetched: {r['fetched']}\n"
+        f"Saved:   {r['saved']}\n"
+        f"Skipped: {r['skipped']}  "
+        f"(status={r['skipped_status']}, window={r['skipped_window']}, bad={r['skipped_bad']})\n"
+        f"Odds:    {r['odds_upserts']} upserts, "
+        f"{r['odds_skipped_empty']} fixtures with no odds",
+        title="Collection",
+    ))
+
+
+@app.command()
+def import_history(
+    competitions: str = typer.Option(
+        ",".join(DEFAULT_COMPETITIONS),
+        help="Comma-separated football-data.org competition codes.",
+    ),
+    seasons: str = typer.Option(
+        ",".join(str(s) for s in DEFAULT_SEASONS),
+        help="Comma-separated season start years.",
+    ),
+):
+    """Backfill historical results from football-data.org into team_matches."""
+    comps = [c.strip() for c in competitions.split(",") if c.strip()]
+    try:
+        ssn = [int(s.strip()) for s in seasons.split(",") if s.strip()]
+    except ValueError:
+        console.print("[red]seasons must be comma-separated integers[/red]")
+        raise typer.Exit(1)
+    console.print(Panel(
+        f"Competitions: {', '.join(comps)}\nSeasons: {', '.join(map(str, ssn))}",
+        title="History import (football-data.org)",
+    ))
+    try:
+        r = import_fdorg_all(comps, ssn, verbose=True)
+    except Exception as e:
+        console.print(f"[red]History import error:[/red] {e}")
+        raise typer.Exit(1)
+    t = Table(title="Import summary")
+    for c in ("Competition", "Fetched", "Written", "Rejected"):
+        t.add_column(c)
+    for p in r["per_competition"]:
+        t.add_row(
+            p["competition"], str(p["fetched"]),
+            str(p["written"]), str(p["rejected"]),
+        )
+    t.add_row(
+        "[bold]TOTAL[/bold]",
+        f"[bold]{r['fetched']}[/bold]",
+        f"[bold]{r['written']}[/bold]",
+        f"[bold]{r['rejected']}[/bold]",
+    )
+    console.print(t)
+
+
+@app.command()
+def import_csv(
+    path: str = typer.Argument(..., help="Path to a football-data.co.uk CSV."),
+    division: str = typer.Option(..., "--division", "-d", help="E0, E1, SP1, etc."),
+    season: str = typer.Option(..., "--season", "-s", help="e.g. 2024-25."),
+):
+    """Import a single football-data.co.uk CSV into team_matches."""
+    r = import_all_csvs([(path, division, season)])[0]
+    if r["error"]:
+        console.print(f"[red]Import error:[/red] {r['error']}")
+        raise typer.Exit(1)
+    console.print(Panel(
+        f"Competition: {r['competition']}\n"
+        f"Inserted: {r['inserted']}\nSkipped: {r['skipped']}",
+        title=f"Imported {path}",
+    ))
+
+
+@app.command()
+def import_csv_batch(
+    directory: str = typer.Option(".", "--dir", help="Folder with CSVs <DIV>_<SEASON>.csv."),
+):
+    """Import every CSV in a directory matching '<DIV>_<SEASON>.csv'."""
+    import os
+    import re
+    pat = re.compile(r"^(?P<div>[A-Z]{1,2}\d?)_(?P<season>\d{4})\.csv$", re.IGNORECASE)
+    pairs = []
+    for name in sorted(os.listdir(directory)):
+        m = pat.match(name)
+        if not m:
+            continue
+        div = m.group("div").upper()
+        season_code = m.group("season")
+        season_label = f"20{season_code[:2]}-{season_code[2:]}"
+        pairs.append((os.path.join(directory, name), div, season_label))
+    if not pairs:
+        console.print("[yellow]No CSVs matched pattern <DIV>_<SEASON>.csv.[/yellow]")
+        return
+    results = import_all_csvs(pairs)
+    t = Table(title="CSV import summary")
+    for c in ("File", "Competition", "Inserted", "Skipped", "Error"):
+        t.add_column(c)
+    for r in results:
+        t.add_row(
+            r["path"].split(os.sep)[-1],
+            r["competition"] or "-",
+            str(r["inserted"]),
+            str(r["skipped"]),
+            r["error"] or "",
+        )
+    console.print(t)
+
+
+@app.command()
+def analyse_matches():
+    """Analyse fixtures when verified team history exists."""
+    rows = analyse()
+    t = Table(title="Match analysis")
+    for c in ["Fixture", "Competition", "Status", "Over 1.5", "Home win", "Away win"]:
+        t.add_column(c)
+    for x in rows:
+        p = x.get("probabilities", {})
+        t.add_row(
+            f"{x['home']} vs {x['away']}",
+            x["competition"],
+            x["status"],
+            f"{p.get('over15', 0):.1%}" if p else "-",
+            f"{p.get('home_win', 0):.1%}" if p else "-",
+            f"{p.get('away_win', 0):.1%}" if p else "-",
+        )
+    console.print(t)
+    console.print("[yellow]No probabilities are fabricated where history is missing.[/yellow]")
+
+
+@app.command()
+def acca():
+    """Build up to ten eligible selections (mixed markets)."""
+    r = build()
+    if not r["legs"]:
+        console.print("[yellow]No qualifying selections.[/yellow]")
+        return
+    t = Table(title=f"ACCA candidates ({len(r['legs'])})")
+    for c in ["Fixture", "Market", "Pick", "Probability", "Odds"]:
+        t.add_column(c)
+    for x in r["legs"]:
+        t.add_row(
+            f"{x['home_team']} vs {x['away_team']}",
+            x["market"], x["selection"],
+            f"{x['probability']:.1%}", f"{x['odds']:.2f}",
+        )
+    console.print(t)
+    console.print(f"Combined odds: {r['combined_odds']:.2f}")
+    console.print(f"Naive joint probability: {r['independence_probability']:.4%}")
+    console.print(r["warning"])
+
+
+@app.command()
+def book_acca(
+    day: str = typer.Option("all", "--day", "-d",
+        help="Which day to book: today / tomorrow / all / integer offset."),
+):
+    """Build an Over 1.5 ACCA and generate a SportyBet booking code."""
+    from datetime import datetime, timezone, timedelta
+    from .acca import _latest_odds
+    from .booking import create_booking_code, BookingError
+    from . import config
+
+    day_offset, label = _parse_day(day)
+    rows = analyse()
+
+    if day_offset is not None:
+        now = datetime.now(timezone.utc)
+        target = (now + timedelta(days=day_offset)).date()
+        lo = datetime(target.year, target.month, target.day, tzinfo=timezone.utc).isoformat()
+        hi = (datetime(target.year, target.month, target.day, tzinfo=timezone.utc) + timedelta(days=1)).isoformat()
+        filtered = []
+        with connect() as con:
+            for r in rows:
+                k = con.execute(
+                    "SELECT kickoff_utc FROM fixtures WHERE event_id=?",
+                    (r["event_id"],),
+                ).fetchone()
+                if k and lo <= k[0] < hi:
+                    filtered.append(r)
+        rows = filtered
+
+    candidates = []
+    with connect() as con:
+        for c in rows:
+            p = c.get("probabilities")
+            if not p:
+                continue
+            prob = p.get("over15")
+            if prob is None or prob < config.MIN_SELECTION_PROBABILITY:
+                continue
+            price = _latest_odds(con, c["event_id"], "over15")
+            if price is None:
+                continue
+            candidates.append({
+                "event_id": c["event_id"],
+                "home_team": c["home"],
+                "away_team": c["away"],
+                "competition": c["competition"],
+                "market": "over15",
+                "selection": "Over 1.5",
+                "probability": prob,
+                "odds": price,
+            })
+
+    candidates.sort(key=lambda x: x["probability"], reverse=True)
+    candidates = candidates[: config.MAX_ACCA_LEGS]
+
+    if not candidates:
+        console.print(f"[yellow]No Over 1.5 selections for {label} with odds available.[/yellow]")
+        return
+
+    console.print(f"[cyan]Building Over 1.5 ACCA for {label} ({len(candidates)} legs)[/cyan]")
+    t = Table(title="Over 1.5 legs")
+    for c in ("Fixture", "Competition", "Probability", "Odds"):
+        t.add_column(c)
+    for x in candidates:
+        t.add_row(
+            f"{x['home_team']} vs {x['away_team']}",
+            x["competition"],
+            f"{x['probability']:.1%}",
+            f"{x['odds']:.2f}",
+        )
+    console.print(t)
+
+    try:
+        result = create_booking_code(candidates)
+    except BookingError as e:
+        console.print(f"[red]Booking failed:[/red] {e}")
+        raise typer.Exit(1)
+
+    console.print(Panel(
+        f"[bold green]{result['shareCode']}[/bold green]\n{result.get('shareURL') or ''}",
+        title=f"SportyBet Booking Code — {label}",
+    ))
+
+
+@app.command()
+def book_longshot(
+    day: str = typer.Option("all", "--day", "-d",
+        help="Which day to book: today / tomorrow / all / integer offset."),
+    target: float = typer.Option(200.0, "--target", "-t",
+        help="Combined odds target (default 200x)."),
+    min_prob: float = typer.Option(0.55, "--min",
+        help="Lower probability bound (default 0.55). Auto-widens if too few legs."),
+    max_prob: float = typer.Option(0.92, "--max",
+        help="Upper probability bound (default 0.92)."),
+):
+    """Build a longshot straight-win ACCA and generate a booking code."""
+    from .longshot import build_longshot
+    from .booking import create_booking_code, BookingError
+
+    day_offset, label = _parse_day(day)
+
+    r = build_longshot(
+        target_odds=target,
+        day_offset=day_offset,
+        min_prob=min_prob,
+        max_prob=max_prob,
+        auto_widen=True,
+    )
+
+    if not r["legs"]:
+        console.print(f"[yellow]No straight-win legs for {label} even at widest band.[/yellow]")
+        console.print(f"[dim]Attempts: {r['attempts']}[/dim]")
+        return
+
+    final_min, final_max = r["final_band"]
+    widened_note = ""
+    if (final_min, final_max) != (min_prob, max_prob):
+        widened_note = (
+            f" [yellow](band widened from "
+            f"{min_prob:.2f}-{max_prob:.2f} to "
+            f"{final_min:.2f}-{final_max:.2f})[/yellow]"
+        )
+
+    console.print(
+        f"[cyan]Longshot for {label}: {len(r['legs'])} legs, "
+        f"combined {r['combined_odds']:.1f}x{widened_note}[/cyan]"
+    )
+    if not r["target_reached"]:
+        console.print(
+            f"[yellow]Target {target}x not reached "
+            f"(max {r['combined_odds']:.1f}x).[/yellow]"
+        )
+
+    t = Table(title=f"Straight-win legs — {label} ({len(r['legs'])})")
+    for c in ("Fixture", "Competition", "Pick", "Prob", "Odds"):
+        t.add_column(c)
+    for x in r["legs"]:
+        t.add_row(
+            f"{x['home_team']} vs {x['away_team']}",
+            x["competition"], x["selection"],
+            f"{x['probability']:.1%}", f"{x['odds']:.2f}",
+        )
+    console.print(t)
+    console.print(f"Naive probability: {r['naive_probability']:.6%}")
+    console.print(f"[dim]Band attempts: {r['attempts']}[/dim]")
+
+    try:
+        result = create_booking_code(r["legs"])
+    except BookingError as e:
+        console.print(f"[red]Booking failed:[/red] {e}")
+        raise typer.Exit(1)
+
+    console.print(Panel(
+        f"[bold green]{result['shareCode']}[/bold green]\n{result.get('shareURL') or ''}",
+        title=f"SportyBet Booking Code — {label}",
+    ))
+
+
+@app.command()
+def status():
+    """Show database record counts."""
+    with connect() as con:
+        for name in ["fixtures", "odds", "team_matches", "predictions", "acca_runs"]:
+            console.print(f"{name:16} {con.execute('SELECT COUNT(*) FROM ' + name).fetchone()[0]}")
+        console.print("")
+        console.print("[bold]team_matches by source:[/bold]")
+        for src, n in con.execute(
+            "SELECT source, COUNT(*) FROM team_matches GROUP BY source ORDER BY 2 DESC"
+        ).fetchall():
+            console.print(f"  {src or 'null':24} {n}")
+
+
+@app.command()
+def import_results(file: str = typer.Argument(...)):
+    """Legacy CSV import with event_id,competition,home_team,away_team,home_goals,away_goals,kickoff_utc."""
+    import csv
+    n = 0
+    with open(file, newline="", encoding="utf-8-sig") as f, connect() as con:
+        for r in csv.DictReader(f):
+            con.execute(
+                "INSERT OR REPLACE INTO team_matches(event_id,competition,home_team,away_team,home_goals,away_goals,kickoff_utc,source) VALUES(?,?,?,?,?,?,?,'csv_import')",
+                (
+                    r["event_id"], r.get("competition", ""),
+                    r["home_team"], r["away_team"],
+                    int(r["home_goals"]), int(r["away_goals"]),
+                    r["kickoff_utc"],
+                ),
+            )
+            n += 1
+    console.print(f"Imported {n} completed matches.")
+
+
+if __name__ == "__main__":
+    app()

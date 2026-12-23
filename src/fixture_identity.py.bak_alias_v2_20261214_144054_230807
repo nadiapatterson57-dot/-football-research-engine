@@ -1,0 +1,71 @@
+"""Explicit country/tournament mapping to existing historical buckets."""
+import json
+
+# Only supported domestic competition names; unknown pairs fail closed.
+# Provider tournament IDs are reported by the audit, not guessed or hard-coded.
+COUNTRY_LEAGUES = {
+    'england': {
+        'premier league': 'Premier League', 'championship': 'Championship',
+        'league one': 'League One', 'league 1': 'League One',
+        'league two': 'League Two', 'league 2': 'League Two',
+        'national league': 'National League',
+    },
+    'germany': {'bundesliga': 'Bundesliga', '2. bundesliga': '2. Bundesliga'},
+    'spain': {'laliga': 'Primera Division', 'la liga': 'Primera Division',
+              'primera division': 'Primera Division', 'laliga 2': 'Segunda Division',
+              'la liga 2': 'Segunda Division', 'segunda division': 'Segunda Division'},
+    'italy': {'serie a': 'Serie A', 'serie b': 'Serie B'},
+    'france': {'ligue 1': 'Ligue 1', 'ligue 2': 'Ligue 2'},
+    'netherlands': {'eredivisie': 'Eredivisie'},
+    'portugal': {'liga portugal': 'Primeira Liga', 'primeira liga': 'Primeira Liga'},
+    'belgium': {'pro league': 'Jupiler Pro League', 'jupiler pro league': 'Jupiler Pro League'},
+    'turkey': {'super lig': 'Super Lig', 'süper lig': 'Super Lig'},
+    'greece': {'super league': 'Super League'},
+    'scotland': {'premiership': 'Premiership'},
+    'brazil': {'brasileiro serie a': 'Campeonato Brasileiro Série A',
+               'brasileiro série a': 'Campeonato Brasileiro Série A',
+               'campeonato brasileiro série a': 'Campeonato Brasileiro Série A'},
+}
+COUNTRY_ALIASES = {'türkiye': 'turkey', 'turkiye': 'turkey', 'the netherlands': 'netherlands'}
+
+# Exact, competition-scoped names observed in the user's database and fixtures.
+TEAM_EQUIVALENTS = {
+    'Bundesliga': {'SV 07 Elversberg': 'Elversberg', 'Hamburger SV': 'Hamburg',
+                   'Schalke': 'Schalke 04'},
+    'Championship': {'Wrexham AFC': 'Wrexham', 'Middlesbrough': 'Middlesbrough FC',
+                     'Millwall': 'Millwall FC', 'Plymouth': 'Plymouth Argyle FC'},
+    'Eredivisie': {'SC Telstar': 'Telstar', 'Willem II Tilburg': 'Willem II',
+                   'ADO Den Haag': 'Den Haag', 'SC Cambuur': 'Cambuur',
+                   'FC Groningen': 'Groningen', 'AZ': 'AZ Alkmaar',
+                   "FC Twente '65": 'FC Twente', 'For Sittard': 'Fortuna Sittard',
+                   'NEC': 'NEC Nijmegen', 'PSV': 'PSV Eindhoven',
+                   'SBV Excelsior': 'Excelsior Rotterdam', 'Zwolle': 'PEC Zwolle'},
+}
+
+
+def fixture_identity(raw):
+    """Return category name/id and tournament name/id; fail closed if absent."""
+    try:
+        data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+        sport = data['sport']
+        if sport.get('id') != 'sr:sport:1' and sport.get('name') != 'Football':
+            return ('', '', '', '')
+        category = sport['category']
+        tournament = category['tournament']
+        return tuple(str(x or '').strip() for x in (
+            category.get('name'), category.get('id'), tournament.get('name'), tournament.get('id')))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return ('', '', '', '')
+
+
+def fixture_history_competition(raw):
+    country, category_id, tournament, tournament_id = fixture_identity(raw)
+    if not country or not category_id or not tournament or not tournament_id:
+        return None
+    c = country.casefold()
+    c = COUNTRY_ALIASES.get(c, c)
+    return COUNTRY_LEAGUES.get(c, {}).get(tournament.casefold())
+
+
+def canonical_history_team(competition, name):
+    return TEAM_EQUIVALENTS.get(competition, {}).get(name, name)

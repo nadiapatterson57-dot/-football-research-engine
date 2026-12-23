@@ -1,0 +1,42 @@
+# Python environment
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# API keys and credentials
+.env
+.env.*
+!.env.example
+credentials.json
+secrets.json
+*.pem
+*.key
+
+# Local databases and match data
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Backups and logs
+backups/
+logs/
+*.log
+*.bak
+*.zip
+
+# Development
+.vscode/
+.idea/
+
+# Node and Vercel
+node_modules/
+.vercel/
+
+# Operating system files
+Thumbs.db
+.DS_Store

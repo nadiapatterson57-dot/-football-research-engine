@@ -1,0 +1,1116 @@
+"""Local V4: V3 controls + reviewed booking-code sharing, never stake placement.
+Run from project root. Existing model and booking module are unchanged.
+"""
+import argparse
+from contextlib import closing, contextmanager
+from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from math import exp, isfinite, log, prod, sqrt
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+import json, os, re, secrets, sqlite3
+import ipaddress
+import sys
+import paper_dashboard_v3 as v3
+
+ROOT = Path(__file__).resolve().parent
+LABELS = {'over15': ('Over/Under','Over 1.5','Under 1.5'), 'home_win': ('1X2','Home','Draw','Away'), 'away_win': ('1X2','Away','Home','Draw')}
+EXPECTED = {'over15': ('18','total=1.5','12'), 'home_win': ('1','','1'), 'away_win': ('1','','3')}
+MODES = {'over15':'Over 1.5', 'core':'Core straight wins', 'longshot':'Longshot straight wins'}
+TTL = timedelta(minutes=5)
+UTC = timezone.utc
+
+def utc(): return datetime.now(UTC)
+def ts(x):
+    d=datetime.fromisoformat(x.replace('Z','+00:00'))
+    return d.astimezone(UTC) if d.tzinfo else d.replace(tzinfo=UTC)
+def require(ok,msg):
+    if not ok: raise ValueError(msg)
+def valid_price(x): return type(x) in (int,float) and isfinite(x) and x>1
+
+def fingerprints(root):
+    return tuple(sha256((root/'src'/n).read_bytes()).hexdigest() for n in ('model.py','fixture_identity.py','team_aliases.py','booking.py','normalize.py','config.py','core.py','longshot.py','sportybet.py'))
+
+def dependencies():
+    from src import model, config, core, longshot, booking, normalize, sportybet
+    from src.fixture_identity import fixture_history_competition
+    from src.collector import local_day_window_utc
+    require(model.MODEL_VERSION=='hybrid_v2','Unexpected model version')
+    require(booking._MARKET_MAP==EXPECTED,'Booking mapping changed; review source')
+    return SimpleNamespace(model=model,config=config,core=core,longshot=longshot,booking=booking,normalize=normalize,client=sportybet.SportyBetClient,identity=fixture_history_competition,window=local_day_window_utc)
+
+def market_prices(con,eid,kind,now,max_age):
+    market,*labels=LABELS[kind]; rows=con.execute('SELECT selection,odds,captured_at FROM odds WHERE event_id=? AND market=?',(eid,market)).fetchall(); prices={}
+    for label,price,stamp in rows:
+        if label not in labels: continue
+        if label in prices or not valid_price(price) or not now-timedelta(minutes=max_age)<=ts(stamp)<=now: return None
+        prices[label]=float(price)
+    return prices if set(prices)==set(labels) else None
+
+def select_legs(rows, mode,d):
+    # Match legacy selection policies; strict prices and canonical league cap in longshot.
+    order=lambda r:(-r['probability'],r['event_id'],r['market'])
+    if mode=='over15':
+        return sorted((r for r in rows if r['market']=='over15' and r['probability']>=d.config.MIN_SELECTION_PROBABILITY),key=order)[:d.config.MAX_ACCA_LEGS], 'Existing Over 1.5 probability threshold and leg cap.'
+    def one_per_fixture(lo,hi,cap=0):
+        chosen=[]; seen=set(); leagues={}
+        for r in sorted(rows,key=order):
+            if r['market']=='over15' or not lo<=r['probability']<=hi or r['event_id'] in seen: continue
+            k=r['competition_key']
+            if cap>0 and leagues.get(k,0)>=cap: continue
+            seen.add(r['event_id']); leagues[k]=leagues.get(k,0)+1; chosen.append(r)
+        return chosen
+    if mode=='core': return one_per_fixture(d.core.MIN_PROB,d.core.MAX_PROB)[:d.core.MAX_LEGS], 'Existing strict core probability band; no widening.'
+    lo,hi=d.longshot.MIN_PROB,d.longshot.MAX_PROB
+    while True:
+        pool=one_per_fixture(lo,hi,getattr(d.config,'MAX_LEGS_PER_COMPETITION',1))
+        if len(pool)>=d.longshot.MIN_LEGS_TARGET or (lo<=d.longshot.FLOOR_MIN and hi>=d.longshot.FLOOR_MAX): break
+        lo=max(d.longshot.FLOOR_MIN,round(lo-d.longshot.WIDEN_STEP,2)); hi=min(d.longshot.FLOOR_MAX,round(hi+d.longshot.WIDEN_STEP,2))
+    selected=[]
+    for r in pool[:d.longshot.MAX_LEGS]:
+        selected.append(r)
+        if prod(x['odds'] for x in selected)>=d.longshot.DEFAULT_TARGET_ODDS: break
+    note=f'Legacy longshot band {lo:.0%}–{hi:.0%}; target {d.longshot.DEFAULT_TARGET_ODDS:g}; no guarantee of reaching target.'
+    return (selected if len(selected)>=5 else []),note
+
+def preview(db,mode,day,d,now):
+    require(mode in MODES and day in ('today','tomorrow','all'),'Invalid preview options')
+    max_age=int(os.environ.get('FIXTURE_SNAPSHOT_MAX_AGE_MINUTES','30')); require(1<=max_age<=1440,'Invalid snapshot age')
+    offset={'today':0,'tomorrow':1,'all':None}[day]
+    # Preserve legacy all-upcoming semantics: goals scans all eligible snapshots;
+    # straight-win builders also use the configured window.
+    window=d.window(offset) if offset is not None or mode!='over15' else None
+    pool=[]
+    with closing(v3.ro(db)) as c:
+        c.execute('BEGIN')
+        for r in d.model._analyse_at(c,now,max_age):
+            p=r.get('probabilities')
+            if r.get('status')!='modelled' or not p: continue
+            eid=r['event_id']; f=c.execute('SELECT competition,home_team,away_team,kickoff_utc,raw_json,updated_at,status FROM fixtures WHERE event_id=?',(eid,)).fetchone()
+            if not f: continue
+            comp,h,a,k,raw,updated,status=f; start=ts(k)
+            if status!='not start' or start<=now or not now-timedelta(minutes=max_age)<=ts(updated)<=now: continue
+            if window and not window[0]<=start<window[1]: continue
+            key=d.identity(raw)
+            if not key: continue
+            for kind in ('over15','home_win','away_win'):
+                prob=p.get(kind)
+                if type(prob) not in (int,float) or not isfinite(prob) or not 0<=prob<=1: continue
+                prices=market_prices(c,eid,kind,now,max_age)
+                if prices is None: continue
+                selection=LABELS[kind][1]
+                pool.append(dict(event_id=eid,competition=comp,competition_key=key,home_team=h,away_team=a,kickoff_utc=start.isoformat(),market=kind,selection=selection,probability=prob,odds=prices[selection],prices=prices))
+    return select_legs(pool,mode,d)
+
+def raw_prices(event,kind):
+    mid,spec,oid=EXPECTED[kind]; market,*labels=LABELS[kind]
+    ms=[m for m in event.get('markets',[]) if str(m.get('id'))==mid and (m.get('specifier') or '')==spec]
+    require(len(ms)==1,'Market unavailable or duplicated')
+    m=ms[0]; require(m.get('desc')==market and str(m.get('status'))=='0' and m.get('banned') is False,'Market not active')
+    prices={}; ids=set()
+    for o in m.get('outcomes',[]):
+        label=o.get('desc'); ident=str(o.get('id')); price=float(o.get('odds'))
+        require(label in labels and label not in prices and ident not in ids and str(o.get('isActive'))=='1' and valid_price(price),'Invalid live outcome')
+        prices[label]=price; ids.add(ident)
+        if label==labels[0]: require(ident==oid,'Outcome ID mismatch')
+    require(set(prices)==set(labels),'Incomplete live market')
+    return prices
+
+def validate_live(legs,events,d,now):
+    require(bool(legs),'No selections'); wanted={r['event_id'] for r in legs}; require(len(wanted)==len(legs),'Duplicate fixture')
+    found={}
+    for event in events:
+        eid=event.get('eventId') or event.get('id')
+        if eid not in wanted: continue
+        require(eid not in found,'Duplicate live event'); found[eid]=event
+    for r in legs:
+        eid=r['event_id']; require(eid in found,'Reviewed fixture missing from provider response: '+eid)
+        raw=found[eid]; x=d.normalize.normalize(raw)
+        require(x['event_id']==eid and x['is_prematch'] and x['status']=='not start','Fixture is not upcoming: '+eid)
+        require((x['home'],x['away'],x['competition'],d.identity(x['raw']))==(r['home_team'],r['away_team'],r['competition'],r['competition_key']),'Fixture identity changed: '+eid)
+        require(ts(x['kickoff'])==ts(r['kickoff_utc']) and ts(x['kickoff'])>now,'Kickoff changed or passed: '+eid)
+        require(raw_prices(raw,r['market'])==r['prices'],'Market prices changed: '+eid+'; collect and preview again')
+    return True
+
+@contextmanager
+def guard(c):
+    with c.mutex:
+        require(not c.job or c.job['status']!='running','Another operation is running')
+        with v3.daily.lock(c.root/'data'/'daily_paper_workflow.lock'):
+            yield
+
+def page(c,review=None,msg='',result=None):
+    e=v3.e; token=e(c.token)
+    html=f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Prediction &amp; Booking | V4</title><style>{v3.CSS} table{{width:100%;border-collapse:collapse}}td,th{{padding:10px;text-align:left;border-bottom:1px solid var(--line)}}select,input{{padding:8px;border:1px solid var(--line);border-radius:6px}} .scroll{{overflow:auto}}</style></head><body><aside><div class="brand">Football Research<small>CONTROL CENTRE / V4 REPAIRED</small></div><nav class="nav"><a href="/">Operations</a><a href="/analytics">Analytics</a><a href="/predictions">Prediction &amp; Booking</a><a href="/expanded">Private expanded leagues</a></nav><div class="sidefoot">Local only · Manual review<br>No stake placement or scheduling</div></aside><main class="main"><header><div><div class="eyebrow">Hybrid V2 workspace</div><h1>Prediction &amp; Booking Centre</h1><p class="muted">Review stored predictions before requesting a share code.</p></div></header><section class="panel pro-build"><h2>Build preview</h2><p>First collect fixtures using Operations. Preview is read-only. No booking request is sent.</p><form method="post" action="/prediction-preview"><input type="hidden" name="token" value="{token}"><label>Strategy <select name="mode">'''
+    html+=''.join(f'<option value="{k}">{e(v)}</option>' for k,v in MODES.items())
+    html+='''</select></label> <label>Window <select name="day"><option value="today">Today (local)</option><option value="tomorrow">Tomorrow (local)</option><option value="all">All upcoming</option></select></label> <button>Preview predictions</button></form><p class="muted">Draw and double chance remain analytics-only. Longshot uses the original strategy defaults. No guarantee of winning or profitability.</p></section>'''
+    if msg: html+=f'<section class="panel pro-notice{" good" if result else ""}"><p>{e(msg)}</p></section>'
+    if review:
+        legs=review['legs']; html+=f'<section class="panel pro-fixtures"><h2>{e(MODES[review["mode"]])} · {e(review["day"])} · {len(legs)} selections</h2><p>{e(review["note"])}</p>'
+        if legs:
+            html+=pro_tiles([('Selections',len(legs)),('Combined snapshot odds',f'{prod(r["odds"] for r in legs):.2f}')])+f'<p class="muted">Individual probabilities are estimates; joint probability is not established.</p><div class="scroll"><table><thead><tr><th>Fixture</th><th>Kickoff UTC</th><th>Selection</th><th>Probability</th><th>Odds</th></tr></thead><tbody>'
+            for r in legs: html+=f'<tr><td>{e(r["home_team"])} vs {e(r["away_team"])}<br><small>{e(r["competition_key"])}</small></td><td>{pro_time(r["kickoff_utc"])}</td><td>{e(r["selection"])}</td><td><span class="pro-estimate"><b>{r["probability"]:.2%}</b></span></td><td>{r["odds"]:.2f}</td></tr>'
+            html+=f'''</tbody></table></div><p>Preview expires in five minutes. Submission fetches current provider markets and rejects changed prices or fixture identities.</p><form method="post" action="/prediction-share"><input type="hidden" name="token" value="{token}"><input type="hidden" name="review" value="{e(review['id'])}"><div class="pro-review-actions"><label><input type="checkbox" name="confirm" value="yes" required> I reviewed these exact selections and want a share code only.</label> <button>Generate SportyBet code</button></div></form>'''
+        else: html+='<p>No qualifying fresh selections. Collect fixtures or choose a different date.</p>'
+        html+='</section>'
+    if result: html+=f'<section class="pro-booking-code"><h2>Provider share code</h2><input readonly aria-label="Booking code" value="{e(result["shareCode"])}"><p>Select and copy this code. No bet was placed by this application.</p></section>'
+    return html+'</main></body></html>'
+
+def private_identity(raw, identity, research):
+    country,cat,tour,tid=identity.fixture_identity(raw)
+    target=(country,tour)
+    expected=research.PROVIDER_IDS.get(target)
+    if target not in research.EXPANSION_SHORTLIST or not expected or (cat,tid)!=('sr:category:'+expected[0],'sr:tournament:'+expected[1]):
+        return None
+    return ' | '.join((country,tour,cat,tid))
+
+
+def private_snapshot(root, db, d, now):
+    """Reuse the screened research path, with no mutation of production analyse()."""
+    import league_research as lr
+    import research_challenger_check as check
+    import research_models_v3 as research
+    from src import fixture_identity as identity
+    require(lr.ROOT.resolve()==root.resolve(),'Unexpected research module path')
+    sources=lr.trial_hashes(); hashes=fingerprints(root)
+    require(d.model.MODEL_VERSION=='hybrid_v2','Unexpected production model')
+    require(lr.DB.is_file(),'Research archive missing; run the existing league research download first')
+    age=int(os.environ.get('FIXTURE_SNAPSHOT_MAX_AGE_MINUTES','30'))
+    require(1<=age<=1440,'Invalid snapshot age')
+    with closing(lr.db_open(lr.DB)) as con, closing(lr.db_open(db)) as pc:
+        con.execute('BEGIN'); pc.execute('BEGIN')
+        require(con.execute('PRAGMA integrity_check').fetchone()[0]=='ok','Research archive integrity failure')
+        data=lr.latest(con)
+        summary=lr.backtest(con,data=data,selected=lr.EXPANSION_SHORTLIST,verbose=False)
+        screen,_=lr.expansion_screen(summary)
+        original=d.model._analyse_at(pc,now,age)
+        provisional,counts,_=lr.trial_prepare({t:data[t] for t in screen if t in data},pc,identity,d.model,research.Dynamic,check.predict,now,age,{},sources)
+        rows=lr.expansion_rows(provisional,original,screen,pc,d.model._market_probability)
+        provisional_by_id={x['event_id']:x for x in provisional}
+        items=[]
+        for row in rows:
+            eid=row['event_id']; p=provisional_by_id[eid]
+            f=pc.execute('SELECT competition,home_team,away_team,kickoff_utc,raw_json,updated_at,status FROM fixtures WHERE event_id=?',(eid,)).fetchone()
+            if not f: continue
+            comp,h,a,k,raw,up,status=f
+            key=private_identity(raw,identity,lr)
+            require(key and key==' | '.join((p['country'],p['competition'],p['category_id'],p['tournament_id'])),'Research fixture identity mismatch')
+            require((h,a,ts(k).isoformat(),raw)==(p['home'],p['away'],p['kickoff_utc'],p['fixture_raw_json']),'Stored fixture differs from research snapshot')
+            require(status=='not start' and ts(k)>now and now-timedelta(minutes=age)<=ts(up)<=now,'Stale private fixture')
+            item={'event_id':eid,'fixture':row['fixture'],'league':' | '.join(row['league']),'kickoff_utc':row['kickoff_utc'],
+                  'canonical_home':p['canonical_home'],'canonical_away':p['canonical_away'],'forecast':{},'choices':{}}
+            for group,info in row['market_groups'].items():
+                item['forecast'].update(info['forecast'])
+                if not info['complete_market']: continue
+                for kind,prob in info['forecast'].items():
+                    if kind not in LABELS: continue # draw is analytic only in the existing booking module
+                    if not (type(prob) in (int,float) and isfinite(prob) and 0<=prob<=1): continue
+                    try:
+                        prices=market_prices(pc,eid,kind,now,age)
+                        if prices is None or prices!=raw_prices(json.loads(raw),kind): continue
+                    except (ValueError,TypeError,KeyError,OverflowError): continue
+                    selection=LABELS[kind][1]
+                    item['choices'][kind]=dict(event_id=eid,competition=comp,competition_key=key,home_team=h,away_team=a,
+                        kickoff_utc=p['kickoff_utc'],market=kind,selection=selection,probability=prob,odds=prices[selection],prices=prices,
+                        canonical_home=p['canonical_home'],canonical_away=p['canonical_away'],history_sha256=p['history_sha256'],identity_status='user_review_required')
+            items.append(item)
+        require(sources==lr.trial_hashes() and hashes==fingerprints(root),'Sources changed during expansion preview')
+    return dict(items=items,baseline=sum(x.get('status')=='modelled' for x in original),counts=dict(counts),
+                sources=sources,hashes=hashes,screened=len(screen),credit=lr.CREDIT)
+
+
+def private_evidence(value):
+    # An external reference is an attestation by the local user, not a URL we
+    # fetch, an independently verified claim, or a persistent alias approval.
+    require(isinstance(value,str),'Invalid identity reference')
+    value=value.strip()
+    if not value: return ''  # manual identity attestation is required even without a link
+    require(len(value)<=2048 and not any(ord(ch)<33 or ord(ch)==127 for ch in value),'Use a valid HTTPS reference or leave the optional field blank')
+    u=urlsplit(value)
+    require(u.scheme=='https' and bool(u.hostname) and not u.username and not u.password,'Use a valid HTTPS reference or leave the optional field blank')
+    return value
+
+
+def private_choose(items, fields, max_legs):
+    expected={'token','review','confirm'} | {f'{name}{i}' for i in range(len(items)) for name in ('pick','proof')}
+    require(set(fields)==expected and fields['confirm']=='yes','Confirm verified identities and use the displayed fixture form')
+    legs=[]; evidence={}; events=set()
+    require(type(max_legs) is int and 1<=max_legs<=100,'Invalid configured leg cap')
+    for i,item in enumerate(items):
+        pick=fields[f'pick{i}']; proof=fields[f'proof{i}']
+        if pick=='none': continue
+        require(pick in item['choices'],'Unavailable or unscreened selection')
+        leg=item['choices'][pick]
+        require(leg['event_id']==item['event_id'] and leg['event_id'] not in events,'Duplicate or changed fixture')
+        try: evidence[leg['event_id']]=private_evidence(proof)
+        except ValueError as exc: raise ValueError(f"{item['fixture']}: {exc}") from exc
+        events.add(leg['event_id']); legs.append(leg)
+    require(1<=len(legs)<=max_legs,f'Select 1 to {max_legs} unique fixtures')
+    return legs,evidence
+
+
+def private_recheck(review, snapshot):
+    require(review['sources']==snapshot['sources'] and review['hashes']==snapshot['hashes'],'Sources changed; preview again')
+    available={item['event_id']:item['choices'] for item in snapshot['items']}
+    legs=[]
+    for old in review['legs']:
+        new=available.get(old['event_id'],{}).get(old['market'])
+        require(new==old,'Reviewed market, identity, prices or forecast changed; preview again')
+        legs.append(new)
+    require(legs and len({x['event_id'] for x in legs})==len(legs),'No selections or duplicate fixture')
+    return legs
+
+
+def private_page(c, state=None, msg='', result=None, submitted=None):
+    e=v3.e; token=e(c.token)
+    html=f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Private League Expansion</title><style>{v3.CSS} .scroll{{overflow:auto}} table{{width:100%;border-collapse:collapse}} th,td{{padding:10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}} select,input{{padding:8px;border:1px solid var(--line);border-radius:6px}} .privateproof{{width:190px;max-width:100%}}</style></head><body><aside><div class="brand">Football Research<small>PRIVATE EXPANSION</small></div><nav class="nav"><a href="/">Operations</a><a href="/analytics">Analytics</a><a href="/predictions">Original Prediction &amp; Booking</a><a href="/expanded">Private expanded leagues</a></nav><div class="sidefoot">Personal use · No Telegram<br>Manual identity review</div></aside><main class="main"><header><div><div class="eyebrow">Hybrid V2 / private</div><h1>Expanded league predictions</h1><p class="muted">Historical-screened markets only. Live performance is not established.</p></div></header><section class="panel pro-build"><h2>Fixture preview</h2><p>Data by football-charts.com. Personal use only. This does not change the original model, automated selectors, paper logs or Telegram.</p><form method="post" action="/expanded-preview"><input type="hidden" name="token" value="{token}"><button>Preview expanded fixtures</button></form><p class="muted">Collect fixtures through Operations first. Review identities against an official fixture listing and club identity evidence before choosing a selection.</p></section>'''
+    if msg: html+=f'<section class="panel pro-notice{" good" if result else ""}"><p>{e(msg)}</p></section>'
+    if state and state['stage']=='choose':
+        s=state['snapshot']; items=s['items']; eligible=sum(bool(x['choices']) for x in items); submitted=submitted or {}
+        html+='<section class="panel pro-coverage pro-fixtures"><h2>Fixture coverage</h2>'+pro_tiles([('Original production',s['baseline']),('Provisional expanded',len(items)),('Fixtures with fresh markets',eligible),('Screened leagues',s['screened'])])+'<p>All new identities are provisional. No selections are preselected. Draw is shown for analysis only. Verify every selected fixture manually and tick the confirmation below. Reference links are optional; the dashboard does not verify them.</p>'
+        if items:
+            html+=f'<form method="post" action="/expanded-review"><input type="hidden" name="token" value="{token}"><input type="hidden" name="review" value="{e(state["id"])}"><div class="scroll"><table><thead><tr><th>Fixture / historical names</th><th>Kickoff UTC</th><th>Model estimates</th><th>Selection / snapshot price</th><th>Reference (optional)</th></tr></thead><tbody>'
+            for i,x in enumerate(items):
+                probs='<div class="pro-estimates">'+''.join(f'<span class="pro-estimate">{e(LABELS[k][1] if k in LABELS else "Draw")}<b>{p:.1%}</b></span>' for k,p in x['forecast'].items())+'</div>'
+                prior=submitted.get(f'pick{i}','none')
+                proof=submitted.get(f'proof{i}','')[:2048]
+                html+=f'<tr><td>{e(x["fixture"])}<br><small>{e(x["league"])}<br>History: {e(x["canonical_home"])} vs {e(x["canonical_away"])}</small></td><td>{pro_time(x["kickoff_utc"])}</td><td>{probs}</td><td><select name="pick{i}" aria-label="Selection for {e(x["fixture"])}"><option value="none">No selection</option>'
+                for k,leg in x['choices'].items(): html+=f'<option value="{e(k)}"{" selected" if prior==k else ""}>{e(leg["selection"])} @ {leg["odds"]:.2f}</option>'
+                html+=f'</select></td><td><input class="privateproof" name="proof{i}" type="text" inputmode="url" maxlength="2048" value="{e(proof)}" placeholder="Optional HTTPS link" aria-label="Identity reference for {e(x["fixture"])}"></td></tr>'
+            html+='</tbody></table></div><div class="pro-review-actions"><p><label><input type="checkbox" name="confirm" value="yes" required> I manually checked the actual fixture, competition, kickoff and both historical team identities for every selected match. I understand that these identities remain provisional and the application has not independently verified my checks or links.</label></p><button>Review selected fixtures</button></div></form>'
+        else: html+='<p>No current screened fixtures. Check the history cutoff and refresh fixtures.</p>'
+        html+='</section>'
+    if state and state['stage']=='share':
+        legs=state['legs']; evidence=state['evidence']
+        html+='<section class="panel pro-fixtures"><h2>Final private review</h2>'+pro_tiles([('Selections',len(legs)),('Combined snapshot odds',f'{prod(x["odds"] for x in legs):.2f}')])+'<p>Identity checks are manually attested by you, not independently verified by the application. Optional references are user supplied.</p><div class="scroll"><table><thead><tr><th>Fixture / historical names</th><th>Selection</th><th>Model estimate</th><th>Price</th><th>Manual check / optional reference</th></tr></thead><tbody>'
+        for x in legs:
+            html+=f'<tr><td>{e(x["home_team"])} vs {e(x["away_team"])}<br><small>{e(x["canonical_home"])} vs {e(x["canonical_away"])}</small></td><td>{e(x["selection"])}</td><td>{x["probability"]:.1%}</td><td>{x["odds"]:.2f}</td><td>{e(evidence[x["event_id"]] or "Manually checked — no link supplied")}</td></tr>'
+        html+=f'''</tbody></table></div><p>Submitting performs the same live kickoff, identity, market and price checks as the original booking page. A share code is not a placed bet. No guarantee of winning.</p><form method="post" action="/expanded-share"><input type="hidden" name="token" value="{token}"><input type="hidden" name="review" value="{e(state['id'])}"><div class="pro-review-actions"><label><input type="checkbox" name="confirm" value="yes" required> Generate a personal share code for these exact selections only.</label> <button>Generate SportyBet code</button></div></form></section>'''
+    if result: html+=f'<section class="pro-booking-code"><h2>Provider share code</h2><input readonly aria-label="Booking code" value="{e(result["shareCode"])}"><p>No bet was placed by this application. Keep this result private.</p></section>'
+    return html+'</main></body></html>'
+
+
+def private_live_identity(raw):
+    import league_research as lr
+    from src import fixture_identity as identity
+    return private_identity(raw,identity,lr)
+
+
+def private_alive(state,now):
+    require(state and timedelta(0)<=now-state['created']<=(timedelta(minutes=15) if state['stage']=='choose' else TTL) and now.date()==state['created'].date(),'Preview expired; create another')
+
+
+# Presentation layer only: the original form endpoints, validation, data and
+# security headers remain unchanged. No external assets or browser scripts.
+PRO_CSS = '''
+body.pro{--bg:#f3f5f8;--panel:#ffffff;--ink:#182535;--muted:#617083;--line:#e0e6ed;--accent:#087f68;--accent-strong:#056653;--soft:#e3f4ee;--nav:#10231f;--console:#10231f;--consoletext:#cde7da;--tablehead:#f5f8fa;--rowhover:#f3faf7;--field:#fff;--warn:#a25b10;--warnbg:#fff5e5;--sidebar:250px;--shadow:0 3px 14px #17322706;color-scheme:light;font:14px/1.55 "Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--ink);margin:0;overflow-x:hidden}
+body.pro.dark{--bg:#101916;--panel:#182520;--ink:#e6eee9;--muted:#a4b6ae;--line:#304139;--accent:#5cd6a7;--accent-strong:#8de8c3;--soft:#21463a;--nav:#0b1713;--console:#0b1713;--consoletext:#c5dfd2;--tablehead:#202f29;--rowhover:#20352c;--field:#13201b;--warn:#f7c078;--warnbg:#402e1e;--shadow:none;color-scheme:dark}
+.pro *{box-sizing:border-box}.pro a{color:inherit}.pro main,.pro section,.pro article,.pro div{min-width:0}
+.pro aside.pro-side{position:fixed;inset:0 auto 0 0;width:var(--sidebar);height:100dvh;overflow-y:auto;background:var(--nav);border-right:1px solid #304a3c;color:#c5d8ce;padding:25px 17px 20px;z-index:5;display:flex;flex-direction:column}
+.pro-brand{display:flex;gap:11px;align-items:center;text-decoration:none;padding:0 4px 25px;border-bottom:1px solid #304a3c;margin-bottom:18px;flex-shrink:0}
+.pro-mark{background:#57d0a1;color:#10231f;border-radius:12px;width:39px;height:39px;display:grid;place-items:center;font-size:15px;font-weight:850;letter-spacing:-.065em;flex:0 0 39px}
+.pro-brand-name{font-size:17px;line-height:1.2;letter-spacing:-.025em;color:#f4fbf8;font-weight:750}
+.pro-brand-sub{display:block;font-size:11px;font-weight:450;letter-spacing:.02em;color:#9ab9a9;margin-top:5px}
+.pro-group{margin:8px 0 18px}.pro-group-label{display:block;color:#83a394;font-size:10px;font-weight:700;letter-spacing:.10em;text-transform:uppercase;margin:0 7px 7px}
+.pro-nav{display:flex;flex-direction:column;gap:4px}
+.pro-nav a{display:flex;align-items:center;gap:11px;text-decoration:none;padding:10px 11px;border-radius:8px;font-size:13px;font-weight:600;color:#c5d8ce;border:1px solid transparent;line-height:1.35}
+.pro-nav a:hover{background:#20382e;color:#fff}
+.pro-nav a.active{background:#25483a;border-color:#3b6653;color:#e1fff0}
+.pro-nav a.active .pro-icon{color:#75e3b7}
+.pro-icon{font-size:16px;color:#9ebfae;min-width:18px;text-align:center;font-weight:650}
+.pro-subnav{border-left:1px solid #365146;padding-left:8px;margin:0 0 0 13px}
+.pro-subnav a{padding:7px 10px;font-size:12px;font-weight:500}
+.pro-side-end{margin-top:auto;padding:16px 8px 0;border-top:1px solid #304a3c;color:#9ab9a9;font-size:11px}
+.pro-side-end strong{display:block;color:#e5f3eb;font-size:12px;margin-bottom:3px}
+.pro-dot{display:inline-block;background:#6fdbab;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:1px}
+.pro .main{margin-left:var(--sidebar);padding:23px clamp(20px,3vw,44px) 48px;max-width:1850px;min-width:0}
+.pro-topbar{display:flex;justify-content:space-between;align-items:center;gap:14px;margin:0 0 26px;padding-bottom:15px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted);font-weight:550;flex-wrap:wrap}
+.pro-topbar strong{color:var(--ink);font-weight:700}.pro-topbar-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.pro .pro-theme{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--ink);padding:7px 11px;text-decoration:none;font-size:12px;font-weight:600}
+.pro .pro-theme:hover{border-color:var(--accent)}
+.pro header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin:0 0 25px}
+.pro h1{font-size:clamp(27px,2.9vw,38px);line-height:1.14;letter-spacing:-.04em;margin:5px 0 8px;color:var(--ink);font-weight:750}
+.pro h2{font-size:18px;font-weight:720;letter-spacing:-.018em;line-height:1.3;margin:0 0 12px}
+.pro h3{font-size:15px;line-height:1.3;font-weight:700;margin:0 0 8px}
+.pro .eyebrow{font-size:11px;letter-spacing:.095em;color:var(--accent);text-transform:uppercase;font-weight:750}
+.pro p{margin:6px 0;line-height:1.55}.pro .muted,.pro small{color:var(--muted)}
+.pro .panel,.pro .card,.pro .kpi,.pro .filterbox,.pro .action{background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);min-width:0}
+.pro .panel,.pro .filterbox{padding:23px;margin:0 0 18px;scroll-margin-top:20px}
+.pro .panel-head{margin-bottom:15px}.pro .panel-head p{color:var(--muted);font-size:13px}
+.pro .cards,.pro .kpis,.pro .pro-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:21px}
+.pro .pro-metrics-pair{grid-template-columns:repeat(2,minmax(0,1fr))}
+.pro .card,.pro .kpi,.pro .pro-metric{padding:18px 19px;min-height:100px}
+.pro .pro-metric{background:var(--panel);border:1px solid var(--line);border-radius:11px;box-shadow:var(--shadow)}
+.pro .card small,.pro .kpi span,.pro .pro-metric small{display:block;color:var(--muted);font-size:12px;font-weight:650;line-height:1.3}
+.pro .card strong,.pro .kpi strong,.pro .pro-metric strong{display:block;font-size:clamp(24px,2.6vw,33px);font-weight:750;letter-spacing:-.04em;line-height:1.15;margin:8px 0 5px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.pro .kpi small{display:block;font-size:11px;line-height:1.4;color:var(--muted)}
+.pro .kpi:nth-child(4),.pro .pro-metric:nth-child(3){background:var(--soft);border-color:var(--line)}
+.pro .pro-coverage .pro-metrics{margin:16px 0}
+.pro .actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px}
+.pro .action{padding:17px;box-shadow:none;min-height:170px;display:flex;flex-direction:column}
+.pro .action p{font-size:13px;color:var(--muted);margin:0 0 10px}
+.pro .action form{margin-top:auto}
+.pro .action label{display:block;margin:10px 0;font-size:12px;color:var(--muted)}
+.pro .action button{width:100%;text-align:left;font-size:12px;padding:10px 12px}
+.pro .action:nth-child(n+6) button{background:var(--panel);border-color:var(--line);color:var(--ink)}
+.pro .action:nth-child(n+6) button:hover{border-color:var(--accent);color:var(--accent-strong)}
+.pro button,.pro .btn{background:var(--accent);border:1px solid var(--accent);border-radius:8px;color:white;font:inherit;font-size:13px;font-weight:650;cursor:pointer;text-decoration:none;padding:10px 15px;display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:38px;transition:background .12s,border-color .12s}
+.pro.dark button,.pro.dark .btn:not(.secondary){color:#0c2117}
+.pro button:hover,.pro .btn:not(.secondary):hover{background:var(--accent-strong);border-color:var(--accent-strong)}
+.pro button:disabled{cursor:not-allowed;opacity:.45}
+.pro .secondary,.pro .btn.secondary{background:var(--panel);color:var(--ink);border:1px solid var(--line)}
+.pro .secondary:hover{border-color:var(--accent)}
+.pro .top,.pro .top-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pro .note{background:var(--soft);color:var(--ink);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:8px;padding:13px 14px;font-size:12px;line-height:1.6;margin:0 0 16px}
+.pro .status,.pro .pill{background:var(--soft);color:var(--accent-strong);padding:5px 10px;border-radius:999px;border:1px solid var(--line);font-size:12px;font-weight:650;display:inline-block}
+.pro .danger,.pro .pro-notice{background:var(--warnbg);color:var(--warn);border:1px solid var(--line);border-left:3px solid var(--warn);border-radius:8px;padding:13px 15px}
+.pro .pro-notice p{margin:0;font-weight:600;overflow-wrap:anywhere}
+.pro .pro-notice.good{background:var(--soft);color:var(--ink);border-left-color:var(--accent)}
+.pro form{min-width:0}.pro input:not([type=hidden]):not([type=checkbox]),.pro select{background:var(--field);color:var(--ink);border:1px solid var(--line);border-radius:8px;min-width:0;padding:9px 10px;font:inherit;font-size:13px;min-height:39px;max-width:100%}
+.pro input[type=checkbox]{accent-color:var(--accent);width:15px;height:15px;vertical-align:-3px;margin-right:6px;cursor:pointer}
+.pro .filters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;align-items:end}
+.pro .filters label{font-size:11px;color:var(--muted);font-weight:650;gap:6px}
+.pro .filters .actions{display:flex;gap:8px;flex-wrap:wrap}.pro .filters .actions .btn{flex:1}
+.pro .filter-title{margin-bottom:15px}.pro .filter-title h2{margin:0}
+.pro .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
+.pro .two>.panel{min-width:0}
+.pro .bar-row{margin:12px 0}.pro .track{height:9px;background:var(--line);border-radius:30px}.pro .track i{background:var(--accent);border-radius:30px}
+.pro .table-wrap,.pro .scroll{overflow:auto;border:1px solid var(--line);border-radius:10px;max-width:100%;background:var(--panel);scrollbar-color:var(--muted) var(--tablehead);margin:12px 0}
+.pro table{width:100%;border-collapse:separate;border-spacing:0;table-layout:auto;font-size:12px;font-variant-numeric:tabular-nums;color:var(--ink)}
+.pro th,.pro td{padding:12px 13px;border-bottom:1px solid var(--line);vertical-align:middle;text-align:left}
+.pro th{font-size:10px;font-weight:750;text-transform:uppercase;letter-spacing:.045em;background:var(--tablehead);color:var(--muted);white-space:nowrap}
+.pro td{min-width:64px}.pro td:first-child{white-space:normal;font-weight:650;min-width:156px}
+.pro tbody tr:hover td{background:var(--rowhover)}.pro tbody tr:last-child td{border-bottom:0}
+.pro .pro-fixtures table{min-width:860px}.pro .pro-fixtures .scroll{max-height:58vh}
+.pro .pro-fixtures th{position:sticky;top:0;z-index:1}
+.pro .pro-fixtures td:first-child{min-width:205px;max-width:280px}
+.pro .pro-fixtures td:nth-child(2){min-width:115px}.pro .pro-fixtures td small{display:block;font-size:11px;line-height:1.45;margin-top:4px;font-weight:450}
+.pro .pro-fixtures select{width:100%;min-width:134px}.pro .pro-fixtures .privateproof{width:100%;min-width:142px}
+.pro .pro-estimates{display:flex;flex-wrap:wrap;gap:5px;max-width:330px}
+.pro .pro-estimate{display:inline-flex;align-items:center;gap:6px;padding:5px 7px;border-radius:6px;background:var(--tablehead);border:1px solid var(--line);font-size:11px;white-space:nowrap}
+.pro .pro-estimate b{color:var(--accent-strong);font-weight:750}
+.pro .pro-time{font-weight:650;white-space:nowrap}
+.pro .fixture{border-color:var(--line)}.pro .fixture summary{padding:16px 8px;gap:12px}
+.pro .fixture summary:hover{background:var(--rowhover)}
+.pro .detail-meta>div{background:var(--tablehead);border:1px solid var(--line);border-radius:7px}
+.pro .state{font-size:11px;padding:5px 8px}.pro.dark .state{background:#2b3832;color:#c1d1c8}
+.pro.dark .state.future{background:#243b49;color:#a5d5f4}.pro.dark .state.pending,.pro.dark .state.review{background:#493924;color:#ffd28a}.pro.dark .state.graded{background:var(--soft);color:var(--accent)}
+.pro .empty-state{background:var(--tablehead);border-color:var(--line);padding:36px 16px}.pro .empty-state strong{color:var(--ink)}
+.pro .cal-chart text{fill:var(--muted)}.pro.dark .cal-chart line{stroke:#41554a}
+.pro .log{background:var(--console);color:var(--consoletext);border-radius:10px;border:1px solid #284438;font-size:12px;padding:18px;line-height:1.65}
+.pro .filelist{border:1px solid var(--line);border-radius:8px;padding:0 12px}
+.pro .pro-build form[action$="-preview"]{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;margin:15px 0}
+.pro .pro-build form[action$="-preview"] label{display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--muted);font-weight:600}
+.pro .pro-review-actions{background:var(--tablehead);border:1px solid var(--line);border-radius:9px;padding:13px 16px;margin:14px 0 0;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.pro .pro-review-actions p,.pro .pro-review-actions label{margin:0;font-size:13px;flex:1 1 350px}.pro .pro-review-actions button{flex-shrink:0}
+.pro .pro-review-actions label{cursor:pointer}
+.pro .pro-booking-code{border:1px solid var(--accent);background:var(--soft);border-radius:12px;padding:24px;margin-bottom:20px}
+.pro .pro-booking-code input[readonly]{font-size:26px;letter-spacing:.14em;font-weight:750;max-width:100%;width:330px;color:var(--ink);padding:13px 16px;text-align:center}
+.pro .footer{color:var(--muted)}
+.pro a:focus-visible,.pro button:focus-visible,.pro input:focus-visible,.pro select:focus-visible,.pro summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+@media(max-width:1200px){.pro .main{padding:22px 24px 35px}.pro .cards,.pro .kpis,.pro .pro-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.pro .actions{grid-template-columns:repeat(2,minmax(0,1fr))}.pro .filters{grid-template-columns:repeat(2,minmax(0,1fr))}.pro .two{grid-template-columns:1fr}}
+@media(max-width:800px){body.pro{--sidebar:0px}.pro aside.pro-side{position:static;width:100%;height:auto;padding:14px 15px;border-right:0;overflow:visible}.pro-brand{padding:0 2px 11px;margin-bottom:0;border:0}.pro-brand-sub{display:none}.pro-mark{height:32px;width:32px;flex-basis:32px;font-size:13px}.pro-brand-name{font-size:15px}.pro-group{margin:6px 0}.pro-group-label,.pro-subnav,.pro-side-end{display:none}.pro-nav{flex-direction:row;flex-wrap:wrap;gap:5px}.pro-nav a{padding:8px 9px;gap:7px;font-size:12px}.pro-icon{font-size:14px;min-width:13px}.pro .main{margin:0;padding:18px 15px 33px}.pro-topbar{margin-bottom:18px}.pro header{margin-bottom:18px}.pro .panel,.pro .filterbox{padding:15px}.pro .cards,.pro .kpis,.pro .pro-metrics{gap:9px}.pro .card,.pro .kpi,.pro .pro-metric{padding:14px;min-height:90px}.pro .pro-fixtures .scroll{max-height:65vh}.pro .pro-review-actions{padding:12px;gap:10px}.pro .pro-review-actions button{width:100%}.pro .fixture summary{grid-template-columns:minmax(0,1fr) 80px 14px;gap:8px}.pro .fixture-status{grid-row:2;grid-column:1}.pro .fixture-prob{grid-column:2;grid-row:1}.pro .chevron{grid-column:3;grid-row:1}}
+@media(max-width:480px){.pro .actions,.pro .filters{grid-template-columns:1fr}.pro .card strong,.pro .kpi strong,.pro .pro-metric strong{font-size:26px}.pro .pro-build form[action$="-preview"] label{flex:1 1 100%}.pro .pro-build form[action$="-preview"] select{width:100%}}
+'''
+
+def pro_tiles(entries):
+    e=v3.e
+    return '<div class="pro-metrics'+(' pro-metrics-pair' if len(entries)==2 else '')+'">'+''.join(f'<article class="pro-metric"><small>{e(label)}</small><strong>{e(value)}</strong></article>' for label,value in entries)+'</div>'
+
+
+def pro_time(value):
+    try: return '<span class="pro-time">'+v3.e(ts(value).strftime('%d %b %Y'))+'</span><br><small>'+v3.e(ts(value).strftime('%H:%M UTC'))+'</small>'
+    except (ValueError,TypeError,AttributeError): return v3.e(value)
+
+
+def pro_theme_href(route,query,theme):
+    # Preserve analytics filters while changing presentation only; form endpoints never change.
+    from urllib.parse import urlencode
+    try: pairs=parse_qs(query,keep_blank_values=True,max_num_fields=20)
+    except ValueError: pairs={}
+    pairs.pop('theme',None); pairs['theme']=[theme]
+    return route+'?'+urlencode(pairs,doseq=True)
+
+
+def professional_layout(body,route,query,theme):
+    """Decorate already-rendered local HTML. Do not touch forms or action URLs."""
+    if '<aside>' not in body or '</head>' not in body or '<main' not in body: return body
+    e=v3.e
+    active='analytics' if route=='/analytics' else 'predictions' if route.startswith('/prediction') else 'expanded' if route.startswith('/expanded') else 'draws' if route=='/draws' else 'connection' if route=='/connection-check' else 'operations'
+    home='/?theme='+theme
+    links=[('operations',home,'▦','Control centre'),('analytics','/analytics','▥','Performance'),('predictions','/predictions','▤','Predictions & booking'),('expanded','/expanded','⊞','Expanded leagues'),('draws','/draws','≋','Full-time draw engine')]
+    nav=lambda values: ''.join(f'<a href="{e(href)}"'+(' class="active" aria-current="page"' if active==key else '')+f'><span class="pro-icon" aria-hidden="true">{icon}</span>{e(label)}</a>' for key,href,icon,label in values)
+    subs=[('','/#operations','·','Actions'),('','/#evidence','·','Historical evidence'),('','/#logs','·','System logs'),('','/#backups','·','Backups')]
+    if active=='analytics': subs=[('','#fixtures','·','Fixture explorer'),('','#performance','·','Market performance'),('','#calibration','·','Calibration'),('','#competitions','·','Competitions'),('','#provenance','·','Evidence')]
+    if active=='operations': subs=[(k,home+href[1:],icon,label) for k,href,icon,label in subs]
+    show_sub=nav(subs) if active in ('analytics','operations') else ''
+    aside='<aside class="pro-side"><a class="pro-brand" href="'+home+'"><span class="pro-mark" aria-hidden="true">FR</span><span class="pro-brand-name">Football Research<span class="pro-brand-sub">Local control centre</span></span></a><div class="pro-group"><span class="pro-group-label">Workspace</span><nav class="pro-nav" aria-label="Main navigation">'+nav(links)+'</nav></div>'
+    if show_sub: aside+='<div class="pro-group"><span class="pro-group-label">On this page</span><nav class="pro-nav pro-subnav" aria-label="Page sections">'+show_sub+'</nav></div>'
+    aside+='<div class="pro-group system"><span class="pro-group-label">System</span><nav class="pro-nav" aria-label="System">'+nav([('connection','/connection-check','◈','Connection check')])+'</nav></div><div class="pro-side-end"><strong><span class="pro-dot"></span>Local workspace</strong>Personal use · No Telegram</div></aside>'
+    # Theme link on a POST response returns to the corresponding GET page;
+    # no repeat submission or automatic share request is performed.
+    target={'operations':'/','analytics':'/analytics','predictions':'/predictions','expanded':'/expanded','draws':'/draws','connection':'/connection-check'}[active]
+    label={'operations':'Control centre','analytics':'Performance','predictions':'Predictions & booking','expanded':'Expanded leagues','draws':'Full-time draw engine','connection':'Connection check'}[active]
+    toggle=e(pro_theme_href(target,query if route==target else '', 'light' if theme=='dark' else 'dark'))
+    theme_control=('<a class="pro-theme" href="'+toggle+'">'+('☀ Light appearance' if theme=='dark' else '☾ Dark appearance')+'</a>') if route==target else ''
+    bar=f'<div class="pro-topbar"><span>Workspace <span aria-hidden="true">/</span> <strong>{e(label)}</strong></span><div class="pro-topbar-actions">{theme_control}</div></div>'
+    body=re.sub(r'<aside>.*?</aside>',lambda _:aside,body,count=1,flags=re.S)
+    body=re.sub(r'<body(?:\s+class="[^"]*")?>',lambda _:f'<body class="pro {theme} pro-{active}">',body,count=1)
+    body=body.replace('</head>','<style>'+PRO_CSS+'</style></head>',1)
+    body=re.sub(r'(<main\b[^>]*>)',lambda m:m[1]+bar,body,count=1)
+    # V3 already supplies a theme button; the unified topbar replaces just that
+    # link. Other original refresh, filter and action controls stay intact.
+    body=re.sub(r'<a class="btn secondary" href="/\?theme=(?:light|dark)">(?:Light|Dark) mode</a>','',body,count=1)
+    return body
+
+
+# Separate, fixed draw-only research model. No production changes or booking.
+DRAW_VERSION = 'Draw Venue v1'
+DRAW_DEV_START = date(2025,7,1)
+DRAW_EVAL_START = date(2026,7,1)
+DRAW_TARGET = .85
+DRAW_MIN_SELECTED = 100
+
+class DrawHistory:
+    """Only completed prior-day scores; league shrinkage and recent venue form."""
+    def __init__(self):
+        from collections import defaultdict, deque
+        self.n=self.hg=self.ag=self.draws=0
+        self.form=defaultdict(lambda:deque(maxlen=20))
+        self.home=defaultdict(lambda:deque(maxlen=20))
+        self.away=defaultdict(lambda:deque(maxlen=20))
+    def add(self,h,a,hg,ag):
+        self.n+=1; self.hg+=hg; self.ag+=ag; self.draws+=int(hg==ag)
+        self.form[h].append(hg==ag); self.form[a].append(hg==ag)
+        self.home[h].append((hg,ag)); self.away[a].append((ag,hg))
+    def predict(self,h,a):
+        if h==a or self.n<50: return None
+        hf,af=self.form.get(h,()),self.form.get(a,())
+        hv,av=self.home.get(h,()),self.away.get(a,())
+        if min(len(hf),len(af))<10 or min(len(hv),len(av))<5: return None
+        mh,ma=self.hg/self.n,self.ag/self.n
+        if min(mh,ma)<=0: return None
+        prior=8
+        def rate(records,idx,base):
+            return (sum(r[idx] for r in records)+prior*base)/(len(records)+prior)
+        lh=max(.05,min(6,rate(hv,0,mh)*rate(av,1,mh)/mh))
+        la=max(.05,min(6,rate(av,0,ma)*rate(hv,1,ma)/ma))
+        league=(self.draws+1)/(self.n+2)
+        # Probability that two independent Poisson counts are equal.
+        term=total=1.
+        for k in range(1,31):
+            term*=lh*la/(k*k); total+=term
+        poisson=exp(-lh-la)*total
+        observed=((sum(hf)+prior*league)/(len(hf)+prior)+(sum(af)+prior*league)/(len(af)+prior))/2
+        raw=.75*poisson+.25*observed
+        return dict(raw=raw,league=league,lh=lh,la=la,home_n=len(hf),away_n=len(af),home_venue=len(hv),away_venue=len(av))
+
+def draw_adjust(raw,offset):
+    p=min(1-1e-6,max(1e-6,raw))
+    z=log(p/(1-p))+offset
+    return 1/(1+exp(-z))
+
+def draw_calibrate(samples):
+    # Intercept only, fixed ridge penalty. Calibration labels never include evaluation dates.
+    if len(samples)<400 or sum(y for p,b,y in samples)<50 or sum(1-y for p,b,y in samples)<50:
+        return None
+    lo,hi=-8.,8.
+    for _ in range(50):
+        mid=(lo+hi)/2
+        grad=sum(draw_adjust(p,mid)-y for p,b,y in samples)+5*mid
+        if grad>0: hi=mid
+        else: lo=mid
+    return (lo+hi)/2
+
+def draw_wilson(hits,n):
+    if not n: return None
+    p=hits/n; z=1.959963984540054
+    return max(0.,(p+z*z/(2*n)-z*sqrt(p*(1-p)/n+z*z/(4*n*n)))/(1+z*z/n))
+
+def draw_metrics(samples,offset):
+    n=len(samples); scored=[(draw_adjust(p,offset),b,y) for p,b,y in samples]
+    selected=[y for p,b,y in scored if p>=DRAW_TARGET]
+    hits=sum(selected); count=len(selected); lower=draw_wilson(hits,count)
+    return dict(n=n,draws=sum(y for p,b,y in scored),selected=count,hits=hits,
+                hit_rate=hits/count if count else None,lower=lower,
+                brier=sum((p-y)**2 for p,b,y in scored)/n if n else None,
+                baseline=sum((b-y)**2 for p,b,y in scored)/n if n else None,
+                mean=sum(p for p,b,y in scored)/n if n else None)
+
+def draw_screen(metrics,offset):
+    return (offset is not None and metrics['selected']>=DRAW_MIN_SELECTED
+            and metrics['lower'] is not None and metrics['lower']>=DRAW_TARGET
+            and metrics['brier'] is not None and metrics['brier']<=metrics['baseline'])
+
+def draw_walk(rows,cutoff):
+    from itertools import groupby
+    from collections import defaultdict
+    histories=defaultdict(DrawHistory); dev=[]; evaluation=[]; targets=0
+    for day,group in groupby(sorted(rows,key=lambda r:r[:4]),key=lambda r:r[0]):
+        if day>=cutoff: raise ValueError('Draw history cutoff violation')
+        batch=list(group)
+        for _,league,h,a,hg,ag in batch:
+            if day>=DRAW_EVAL_START: targets+=1
+            if day<DRAW_DEV_START: continue
+            p=histories[league].predict(h,a)
+            if p is not None:
+                (evaluation if day>=DRAW_EVAL_START else dev).append((p['raw'],p['league'],int(hg==ag)))
+        for _,league,h,a,hg,ag in batch: histories[league].add(h,a,hg,ag)
+    offset=draw_calibrate(dev)
+    metrics=draw_metrics(evaluation,offset if offset is not None else 0.)
+    return histories,offset,dict(metrics,targets=targets,dev=len(dev),validated=draw_screen(metrics,offset))
+
+def draw_snapshot(db,now,model=None):
+    if model is None:
+        from src import model
+    from collections import Counter
+    require(model.MODEL_VERSION=='hybrid_v2','Unrecognised production identity adapter')
+    max_age=int(os.environ.get('FIXTURE_SNAPSHOT_MAX_AGE_MINUTES','30'))
+    require(1<=max_age<=1440,'Invalid snapshot age')
+    supported={league for mapping in model.COUNTRY_LEAGUES.values() for league in mapping.values()}
+    items=[]; counts=Counter()
+    with closing(v3.ro(db)) as con:
+        con.execute('BEGIN')
+        rows,audit=model._load_prior_rows(con,model.canonical_history_team,supported,now.date())
+        histories,offset,m=draw_walk(rows,now.date())
+        fixtures=con.execute("""SELECT event_id,competition,home_team,away_team,kickoff_utc,raw_json,updated_at
+            FROM fixtures WHERE status='not start' AND julianday(kickoff_utc)>julianday(?)
+            AND julianday(updated_at) BETWEEN julianday(?,?) AND julianday(?) ORDER BY event_id""",
+            (now.isoformat(),now.isoformat(),f'-{max_age} minutes',now.isoformat())).fetchall()
+        seen=set()
+        for eid,comp,home,away,k,raw,updated in fixtures:
+            if not now<ts(k) or not now-timedelta(minutes=max_age)<=ts(updated)<=now:
+                counts['ineligible']+=1; continue
+            league=model.fixture_history_competition(raw)
+            if league not in supported:
+                counts['unsupported']+=1; continue
+            h,a=(model.canonical_history_team(league,model.resolve_team(t)) for t in (home,away))
+            require(h!=a,'Canonical self-match: '+str(eid))
+            # If an event appears more than once under canonical identities, do not present it.
+            key=(league,h,a,ts(k))
+            require(key not in seen,'Duplicate canonical fixture; review collection')
+            seen.add(key)
+            p=histories[league].predict(h,a)
+            if p is None:
+                counts['insufficient history']+=1; continue
+            probability=draw_adjust(p['raw'],offset if offset is not None else 0.)
+            items.append(dict(event_id=eid,home=home,away=away,league_name=league,kickoff=k,
+                      probability=probability,qualified=m['validated'] and probability>=DRAW_TARGET,**p))
+        counts['modelled']=len(items)
+    return dict(now=now,history=len(rows),latest=rows[-1][0] if rows else None,metrics=m,
+                offset=offset,max_age=max_age,counts=dict(counts),items=sorted(items,key=lambda x:(-x['probability'],x['event_id'])))
+
+def draw_page(c,data=None,error=None):
+    e=v3.e
+    head='<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Full-time draw engine</title><style>'+v3.CSS+'''</style></head><body><aside></aside><main class="main">
+    <header><div><h1>Full-time draw engine</h1><p class="muted">Independent research model · Full-time 90-minute draw</p></div><a class="btn secondary" href="/draws">Refresh analysis</a></header>'''
+    end='</main></body></html>'
+    if error is not None:
+        return head+'<section class="panel"><h2>Analysis unavailable</h2><p>'+e(error)+'</p><p class="muted">No predictions were generated. Check the local database, collect fixtures and refresh.</p></section>'+end
+    m=data['metrics']; items=data['items']; qualified=sum(x['qualified'] for x in items)
+    pct=lambda x:'N/A' if x is None else f'{x:.1%}'
+    score=lambda x:'N/A' if x is None else f'{x:.4f}'
+    screen='Passed historical screen' if m['validated'] else '85% target not validated'
+    body=pro_tiles([('Target draw hit rate','85%'),('Historical selected hit rate',pct(m['hit_rate'])),('Qualified upcoming fixtures',str(qualified)),('Modelled upcoming fixtures',str(len(items)))])
+    body+='<section class="panel"><h2>'+e(screen)+'</h2><p>'+('The fixed historical screen passed; future performance is not guaranteed.' if m['validated'] else 'No fixture can qualify until the model demonstrates the required historical evidence. Research probabilities below are estimates, not recommendations.')+'</p><p class="muted">Historical screen: at least 100 predictions at 85% estimated probability or higher, a nominal 95% Wilson lower bound of at least 85%, sufficient earlier calibration data and Brier score no worse than the league baseline. Matches are not independent; the interval is descriptive, not a guarantee.</p></section>'
+    body+='<section class="panel"><h2>Chronological evaluation</h2><p class="muted">'+e(f'{DRAW_VERSION} · Calibration: {DRAW_DEV_START} to {DRAW_EVAL_START} (exclusive). Evaluation: {DRAW_EVAL_START} to {data["now"].date()} (exclusive). Previously examined historical dates; not an independent prospective test.')+'</p>'
+    body+='<div class="scroll"><table><thead><tr><th>Evaluation fixtures</th><th>Actual draw rate</th><th>Selected / correct</th><th>95% lower bound</th><th>Model Brier</th><th>League Brier</th></tr></thead><tbody><tr>'+''.join('<td>'+e(v)+'</td>' for v in (f'{m["n"]:,} / {m["targets"]:,}',pct(m['draws']/m['n'] if m['n'] else None),f'{m["selected"]:,} / {m["hits"]:,}',pct(m['lower']),score(m['brier']),score(m['baseline'])))+'</tr></tbody></table></div>'
+    body+='<p class="muted">'+e(f'Calibration sample: {m["dev"]:,} · '+('Fitted on earlier dates only' if data['offset'] is not None else 'Insufficient calibration; raw probabilities only')+f' · Prior history: {data["history"]:,} matches · Latest: {data["latest"] or "N/A"}')+'</p></section>'
+    body+='<section class="panel"><h2>Upcoming draw forecasts</h2><p class="muted">'+e(f'As of {data["now"].strftime("%d %b %Y, %H:%M UTC")} · Fresh snapshots ≤ {data["max_age"]} minutes · Approved production league identities only · Ranked by estimated probability')+'</p>'
+    if not qualified: body+='<p><strong>No qualifying draw predictions.</strong></p>'
+    if not items:
+        body+='<p class="muted">No fresh fixtures with enough verified historical data. Use Control centre → Collect fixtures and odds, then refresh.</p>'
+    else:
+        body+='<div class="scroll"><table><thead><tr><th>Fixture / competition</th><th>Kickoff</th><th>Draw probability</th><th>League prior</th><th>Venue history H / A</th><th>Status</th></tr></thead><tbody>'
+        for x in items:
+            body+='<tr><td><strong>'+e(x['home']+' vs '+x['away'])+'</strong><br><small>'+e(x['league_name'])+'</small></td><td>'+pro_time(x['kickoff'])+'</td><td><strong>'+e(pct(x['probability']))+'</strong></td><td>'+e(pct(x['league']))+'</td><td>'+e(f'{x["home_venue"]} / {x["away_venue"]}')+'</td><td>'+('Meets historical screen' if x['qualified'] else 'Research only')+'</td></tr>'
+        body+='</tbody></table></div>'
+    body+='<p class="muted">'+e(' · '.join(f'{key}: {n}' for key,n in data['counts'].items()) or 'No eligible snapshots')+'</p></section>'
+    body+='<section class="panel"><h2>Model methodology</h2><p>The draw estimate combines a venue-adjusted Poisson score model (75%) with smoothed recent team draw frequencies (25%). At least 50 prior league matches, 10 per team and 5 relevant venue matches are required. Every historical match is predicted using earlier calendar dates only. No future results, odds, or artificial probability boosting are used.</p><p class="muted">Read-only. No automatic selections, booking codes, model promotion or modification of the existing paper logs. No profitability claims.</p></section>'
+    return head+body+end
+
+
+REPAIR_VERSION = 'V4 professional / draw research engine'
+
+
+def handler(c,port):
+    Base=v3.handler_for(c,port)
+    if not hasattr(Base,'reject_bad_origin'):
+        raise RuntimeError('This repair requires the V3 dependency from Origin Fix 2. Installed: '+str(v3.__file__))
+    expected_host=f'127.0.0.1:{port}'
+    expected_origin='http://'+expected_host
+    class H(Base):
+        def origin_error(self):
+            # Synchronizer-token CSRF protection is mandatory on all POST routes.
+            # Optional browser metadata is defense in depth, not authentication.
+            # Exact Host + loopback peer prevent DNS rebinding; no CORS, no framing.
+            if not self.valid_host(): return 'Host does not match '+expected_host
+            try:
+                if not ipaddress.ip_address(self.client_address[0]).is_loopback: return 'Non-loopback peer'
+            except ValueError: return 'Invalid peer'
+            origins=self.headers.get_all('Origin',[])
+            refs=self.headers.get_all('Referer',[])
+            sites=self.headers.get_all('Sec-Fetch-Site',[])
+            if any(len(x)>1 for x in (origins,refs,sites)): return 'Duplicate security headers'
+            if origins and origins not in ([expected_origin],['null'],['']): return 'Explicit foreign Origin'
+            if refs and refs[0]:
+                try:
+                    ref=urlsplit(refs[0])
+                    if ref.scheme!='http' or ref.netloc!=expected_host: return 'Explicit foreign Referer'
+                except ValueError: return 'Invalid Referer'
+            if sites and sites[0].lower()=='cross-site': return 'Browser reports cross-site request'
+            # Missing/null Origin, omitted Referer and absent Fetch Metadata
+            # are permitted. The POST handler still requires the unguessable token.
+            return None
+        def reject_bad_origin(self):
+            error=self.origin_error()
+            if not error: return False
+            # Only the security-header names/values, never the POST body or token.
+            details='; '.join(k+'='+repr(self.headers.get(k,'<missing>'))[:180] for k in ('Host','Origin','Referer','Sec-Fetch-Site'))
+            print('['+REPAIR_VERSION+'] '+error+' | '+details,flush=True)
+            self.send_body(403,REPAIR_VERSION+' | '+error+' | '+details+' | Open '+expected_origin+' directly in a fresh browser tab.','text/plain; charset=utf-8')
+            return True
+        def connection_page(self,passed=False):
+            label='Connection test PASSED. Your form token was accepted.' if passed else 'This test checks the browser form connection without touching the database or provider.'
+            return '<!doctype html><html><head><meta charset="utf-8"><title>Connection check</title><style>'+v3.CSS+'</style></head><body><aside></aside><main class="main"><section class="panel"><h1>'+v3.e(REPAIR_VERSION)+'</h1><p>'+v3.e(label)+'</p><form method="post" action="/connection-check"><input type="hidden" name="token" value="'+v3.e(c.token)+'"><button type="submit">Test connection</button></form><p><a href="/">Return to dashboard</a></p></section></main></body></html>'
+
+        def send_body(self,code,body,kind='text/html; charset=utf-8'):
+            if urlsplit(self.path).path=='/' and code==200:
+                body=body.replace('<a href="/analytics">Read-only analytics</a>','<a href="/analytics">Read-only analytics</a><a href="/predictions">Prediction &amp; Booking</a><a href="/expanded">Private expanded leagues</a>').replace('CONTROL CENTRE / V3','CONTROL CENTRE / V4 REPAIRED').replace('<a href="#operations">Operations</a>','<a href="#operations">Operations</a><a href="/connection-check">Connection check</a>').replace('No booking or Telegram','Share codes via separate reviewed page')
+            if kind.startswith('text/html') and '<aside>' in body:
+                parts=urlsplit(self.path)
+                # Appearance preference is process-local only. A theme change
+                # never changes a fixture, form token, market or response status.
+                theme=getattr(c,'ui_theme','light')
+                if self.command=='GET' and code==200:
+                    try: requested=parse_qs(parts.query,max_num_fields=20).get('theme',[])
+                    except ValueError: requested=[]
+                    if requested in (['light'],['dark']): theme=requested[0]
+                    if parts.path=='/' and not requested: theme='light'
+                    c.ui_theme=theme
+                body=professional_layout(body,parts.path,parts.query,theme)
+            return super().send_body(code,body,kind)
+        def do_GET(self):
+            if not self.valid_host(): return self.send_body(403,'Forbidden host','text/plain')
+            if len(self.path)>4096: return self.send_body(414,'Request too long','text/plain')
+            route=urlsplit(self.path).path
+            if route=='/draws':
+                try: return self.send_body(200,draw_page(c,draw_snapshot(c.db,utc())))
+                except Exception as exc: return self.send_body(409,draw_page(c,error=str(exc)))
+            if route=='/expanded': return self.send_body(200,private_page(c))
+            if route=='/connection-check': return self.send_body(200,self.connection_page())
+            if route=='/predictions': return self.send_body(200,page(c))
+            return super().do_GET()
+        def private_post(self):
+            if self.reject_bad_origin(): return
+            try:
+                require(self.headers.get_content_type()=='application/x-www-form-urlencoded' and not self.headers.get('Transfer-Encoding') and len(self.headers.get_all('Content-Length',[]))==1,'Invalid form')
+                n=int(self.headers['Content-Length']); require(1<=n<=131072,'Invalid body size'); self.connection.settimeout(10)
+                f=parse_qs(self.rfile.read(n).decode(),strict_parsing=True,keep_blank_values=True,max_num_fields=1203)
+                require(all(len(v)==1 for v in f.values()),'Duplicate form fields'); f={k:v[0] for k,v in f.items()}
+                require(secrets.compare_digest(f.get('token','').encode(),c.token.encode()),'Invalid token')
+                status=200
+                with guard(c):
+                    if self.path=='/expanded-preview':
+                        require(set(f)=={'token'},'Invalid preview fields'); c.private_review=None
+                        d=dependencies(); now=utc(); s=private_snapshot(c.root,c.db,d,now)
+                        require(s['hashes']==getattr(c,'startup_hashes',s['hashes']),'Source changed since startup; restart dashboard')
+                        require(len(s['items'])<=600,'Too many fixtures to review; narrow research scope')
+                        c.private_review=dict(stage='choose',id=secrets.token_urlsafe(24),created=now,snapshot=s)
+                        body=private_page(c,c.private_review)
+                    else:
+                        r=getattr(c,'private_review',None)
+                        require(r and secrets.compare_digest(f.get('review',''),r['id']),'Review missing or already used')
+                        c.private_review=None # every accepted review token is single use
+                        now=utc(); private_alive(r,now)
+                        if self.path=='/expanded-review':
+                            require(r['stage']=='choose','Wrong review stage')
+                            d=dependencies(); s=r['snapshot']
+                            require(s['hashes']==fingerprints(c.root)==getattr(c,'startup_hashes',s['hashes']),'Source changed; restart dashboard')
+                            try:
+                                legs,evidence=private_choose(s['items'],f,d.config.MAX_ACCA_LEGS)
+                            except ValueError as exc:
+                                # Keep the original snapshot lifetime and retire the submitted token.
+                                # Only a fresh token for the choose stage is issued; no booking occurs.
+                                c.private_review=dict(r,id=secrets.token_urlsafe(24))
+                                status=409
+                                body=private_page(c,c.private_review,msg='Review incomplete: '+str(exc),submitted=f)
+                            else:
+                                c.private_review=dict(stage='share',id=secrets.token_urlsafe(24),created=now,legs=legs,evidence=evidence,sources=s['sources'],hashes=s['hashes'])
+                                body=private_page(c,c.private_review)
+                        else:
+                            require(r['stage']=='share' and set(f)=={'token','review','confirm'} and f['confirm']=='yes','Final explicit confirmation required')
+                            d=dependencies(); require(r['hashes']==fingerprints(c.root)==getattr(c,'startup_hashes',r['hashes']),'Source changed; restart dashboard')
+                            legs=private_recheck(r,private_snapshot(c.root,c.db,d,now)); now=utc(); private_alive(r,now)
+                            events=d.client().upcoming(); now=utc(); private_alive(r,now)
+                            private_deps=SimpleNamespace(**{**vars(d),'identity':private_live_identity})
+                            validate_live(legs,events,private_deps,now)
+                            import league_research as lr
+                            require(r['hashes']==fingerprints(c.root) and r['sources']==lr.trial_hashes(),'Source changed during live validation')
+                            result=d.booking.create_booking_code(legs)
+                            require(isinstance(result.get('shareCode'),str) and bool(result['shareCode'].strip()),'Provider did not return a share code')
+                            body=private_page(c,msg='Provider accepted your manually reviewed private selections.',result=result)
+                return self.send_body(status,body)
+            except Exception as exc: return self.send_body(409,private_page(c,msg='STOPPED: '+str(exc)))
+        def do_POST(self):
+            if self.path in ('/expanded-preview','/expanded-review','/expanded-share'): return self.private_post()
+            if self.path=='/connection-check':
+                if self.reject_bad_origin(): return
+                try:
+                    require(self.headers.get_content_type()=='application/x-www-form-urlencoded' and not self.headers.get('Transfer-Encoding') and len(self.headers.get_all('Content-Length',[]))==1,'Invalid form')
+                    n=int(self.headers['Content-Length']); require(1<=n<=4096,'Invalid body size'); self.connection.settimeout(10)
+                    f=parse_qs(self.rfile.read(n).decode(),strict_parsing=True,max_num_fields=1)
+                    require(set(f)=={'token'} and len(f['token'])==1 and secrets.compare_digest(f['token'][0].encode(),c.token.encode()),'Invalid form token. Reload the dashboard.')
+                    return self.send_body(200,self.connection_page(True))
+                except Exception as exc: return self.send_body(403,'Connection check rejected: '+v3.e(exc),'text/plain; charset=utf-8')
+            if self.path not in ('/prediction-preview','/prediction-share'): return super().do_POST()
+            if self.reject_bad_origin(): return
+            try:
+                require(self.headers.get_content_type()=='application/x-www-form-urlencoded' and not self.headers.get('Transfer-Encoding') and len(self.headers.get_all('Content-Length',[]))==1,'Invalid form')
+                n=int(self.headers['Content-Length']); require(1<=n<=4096,'Invalid body size'); self.connection.settimeout(10)
+                f=parse_qs(self.rfile.read(n).decode(),strict_parsing=True,max_num_fields=5); require(all(len(v)==1 for v in f.values()),'Duplicate fields'); f={k:v[0] for k,v in f.items()}
+                require(secrets.compare_digest(f.get('token','').encode(),c.token.encode()),'Invalid token')
+                with guard(c):
+                    if self.path=='/prediction-preview':
+                        require(set(f)=={'token','mode','day'},'Invalid fields'); d=dependencies(); now=utc(); hashes=fingerprints(c.root); legs,note=preview(c.db,f['mode'],f['day'],d,now)
+                        require(hashes==fingerprints(c.root),'Source changed during preview')
+                        require(hashes==getattr(c,'startup_hashes',hashes),'Source changed since server launch; restart V4')
+                        c.review=dict(id=secrets.token_urlsafe(24),created=now,hashes=hashes,legs=legs,note=note,mode=f['mode'],day=f['day']); body=page(c,c.review)
+                    else:
+                        require(set(f)=={'token','review','confirm'} and f['confirm']=='yes','Explicit confirmation required')
+                        r=getattr(c,'review',None); require(r and secrets.compare_digest(f['review'],r['id']),'Preview missing or already used'); c.review=None
+                        now=utc(); require(timedelta(0)<=now-r['created']<=TTL and now.date()==r['created'].date(),'Preview expired; create another')
+                        require(r['hashes']==fingerprints(c.root)==getattr(c,'startup_hashes',r['hashes']),'Source changed; restart V4'); d=dependencies()
+                        # Rebuild from current stored snapshot to detect all changed selections/probabilities.
+                        legs,_=preview(c.db,r['mode'],r['day'],d,now); require(legs==r['legs'] and legs,'Stored selections changed; create another preview')
+                        events=d.client().upcoming(); now=utc(); require(now-r['created']<=TTL and now.date()==r['created'].date(),'Preview expired during live validation')
+                        validate_live(legs,events,d,now); require(r['hashes']==fingerprints(c.root),'Source changed during validation')
+                        # Exactly one request, no automatic retry. A network failure may leave a provider-side code.
+                        result=d.booking.create_booking_code(legs); require(isinstance(result.get('shareCode'),str) and bool(result['shareCode'].strip()),'Provider did not return a share code')
+                        body=page(c,msg='Provider accepted the reviewed selections.',result=result)
+                return self.send_body(200,body)
+            except Exception as exc: return self.send_body(409,page(c,msg='STOPPED: '+str(exc)))
+    return H
+
+def professional_self_test():
+    """Layout regression tests independent of provider, model and real database."""
+    from html.parser import HTMLParser
+    from tempfile import TemporaryDirectory
+    from http.client import HTTPConnection
+    import threading
+    import paper_predictions as paper
+    class FormParser(HTMLParser):
+        def __init__(self): super().__init__(); self.forms=[]; self.current=None
+        def handle_starttag(self,tag,attrs):
+            d=dict(attrs)
+            if tag=='form':
+                self.current=[d,[]]; self.forms.append(self.current)
+            elif self.current is not None and tag in ('input','select','option','button'):
+                self.current[1].append((tag,d))
+        def handle_endtag(self,tag):
+            if tag=='form': self.current=None
+    def form_signature(html):
+        p=FormParser(); p.feed(html); return p.forms
+    with TemporaryDirectory() as t:
+        root=Path(t); (root/'data').mkdir(); c=v3.Centre(root)
+        with closing(sqlite3.connect(c.db)) as db:
+            db.executescript(paper.SCHEMA+'; CREATE TABLE team_matches(id); CREATE TABLE predictions_log(id);')
+            db.commit()
+        old=sha256(c.db.read_bytes()).digest()
+        now=utc(); fixture='Home <club> vs Other'; leg={'event_id':'e','home_team':'Home <club>','away_team':'Other','competition_key':'Example league','canonical_home':'Home','canonical_away':'Other','selection':'Over 1.5','probability':.75,'odds':1.4,'kickoff_utc':(now+timedelta(days=1)).isoformat()}
+        item=dict(event_id='e',fixture=fixture,league='Example league',kickoff_utc=leg['kickoff_utc'],canonical_home='Home',canonical_away='Other',forecast={'over15':.75},choices={'over15':leg})
+        choose=dict(stage='choose',id='review-token',snapshot=dict(items=[item],baseline=2,screened=1))
+        share=dict(stage='share',id='share-token',legs=[leg],evidence={'e':''})
+        raw_pages=[(v3.render(c,'light'),'/',''),(v3.analytics(c,'q=Example'),'/analytics','q=Example'),(page(c),'/predictions',''),(private_page(c),'/expanded',''),(private_page(c,choose),'/expanded-preview',''),(private_page(c,share),'/expanded-review','')]
+        for raw,route,query in raw_pages:
+            styled=professional_layout(raw,route,query,'dark')
+            assert 'class="pro dark pro-' in styled and styled.count('class="pro-side"')==1
+            assert 'aria-current="page"' in styled and form_signature(raw)==form_signature(styled)
+            assert '<script' not in styled and '<link rel="stylesheet"' not in styled
+        assert 'value="review-token"' in professional_layout(raw_pages[4][0],'/expanded-preview','','light')
+        assert 'Home &lt;club&gt;' in professional_layout(raw_pages[4][0],'/expanded-preview','','light')
+        assert 'q=Example&amp;theme=light' in professional_layout(raw_pages[1][0],'/analytics','q=Example','dark')
+        server=ThreadingHTTPServer(('127.0.0.1',0),BaseHTTPRequestHandler);server.RequestHandlerClass=handler(c,server.server_port)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            for path,theme,active in [('/?theme=dark','dark','operations'),('/analytics?q=Example','dark','analytics'),('/predictions?theme=light','light','predictions'),('/expanded','light','expanded'),('/connection-check','light','connection')]:
+                with closing(HTTPConnection('127.0.0.1',server.server_port,timeout=5)) as h:
+                    h.request('GET',path); response=h.getresponse(); html=response.read().decode()
+                    assert response.status==200,(path,response.status)
+                    assert f'class="pro {theme} pro-{active}"' in html,(path,theme,active)
+                    assert 'frame-ancestors' in response.getheader('Content-Security-Policy','')
+            assert sha256(c.db.read_bytes()).digest()==old
+        finally: server.shutdown();server.server_close();thread.join()
+    print('Professional UI tests passed: unified routes, theme navigation, intact form fields and tokens, escaped fixture names, security headers, database unchanged.')
+
+
+def private_self_test():
+    import copy, threading
+    from tempfile import TemporaryDirectory
+    from http.client import HTTPConnection
+    from urllib.parse import urlencode
+    from unittest.mock import patch
+    import league_research as lr
+    now=utc(); start=(now+timedelta(hours=2)).isoformat()
+    key='Germany | 3. Liga | sr:category:30 | sr:tournament:491'
+    leg=dict(event_id='x',competition='3. Liga',competition_key=key,home_team='A <club>',away_team='B',canonical_home='A',canonical_away='B',kickoff_utc=start,market='home_win',selection='Home',probability=.60,odds=1.6,prices={'Home':1.6,'Draw':3.2,'Away':4.0},history_sha256='test-history',identity_status='user_review_required')
+    item=dict(event_id='x',fixture='A <club> vs B',league='Germany | 3. Liga',kickoff_utc=start,canonical_home='A',canonical_away='B',forecast={'home_win':.6,'draw':.2,'away_win':.2},choices={'home_win':leg})
+    sample=dict(items=[item],baseline=166,counts={},sources={'hash':'test'},hashes=('test',),screened=1,credit='test')
+    review=dict(sources=sample['sources'],hashes=sample['hashes'],legs=[leg])
+    def reject(fn):
+        try: fn()
+        except ValueError: return
+        raise AssertionError('Unsafe private state accepted')
+    form=dict(token='token',review='review',confirm='yes',pick0='home_win',proof0='https://example.com/fixture')
+    assert private_choose([item],form,10)==([leg],{'x':form['proof0']})
+    assert private_choose([item],dict(form,proof0=''),10)==([leg],{'x':''})
+    assert private_choose([item],dict(form,proof0='  https://example.com/fixture#teams  '),10)==([leg],{'x':'https://example.com/fixture#teams'})
+    for bad in (dict(form,pick0='over15'),dict(form,confirm='no'),dict(form,proof0='javascript:bad'),dict(form,proof0='https://user@host.test/')):
+        reject(lambda:private_choose([item],bad,10))
+    reject(lambda:private_choose([item,item],dict(form,pick1='home_win',proof1=form['proof0']),10))
+    assert private_recheck(review,sample)==[leg]
+    s=copy.deepcopy(sample); s['items'][0]['choices']['home_win']['odds']=1.7
+    reject(lambda:private_recheck(review,s))
+    reject(lambda:private_recheck(review,dict(sample,sources={'hash':'different'})))
+    reject(lambda:private_alive(dict(stage='share',created=now-timedelta(minutes=6)),now))
+    raw={'eventId':'x','markets':[dict(id='1',desc='1X2',status=0,banned=False,outcomes=[dict(id='1',desc='Home',odds='1.6',isActive=1),dict(id='2',desc='Draw',odds='3.2',isActive=1),dict(id='3',desc='Away',odds='4.0',isActive=1)])]}
+    with TemporaryDirectory() as t:
+        root=Path(t); (root/'data').mkdir(); c=v3.Centre(root); c.startup_hashes=('test',)
+        with closing(sqlite3.connect(c.db)) as db: db.execute('CREATE TABLE untouched(id)'); db.commit()
+        old_hash=sha256(c.db.read_bytes()).digest(); calls=[]
+        deps=SimpleNamespace(config=SimpleNamespace(MAX_ACCA_LEGS=10),client=lambda:SimpleNamespace(upcoming=lambda:[raw]),
+          normalize=SimpleNamespace(normalize=lambda x:dict(event_id='x',home='A <club>',away='B',competition='3. Liga',kickoff=start,status='not start',is_prematch=True,raw='raw')),
+          booking=SimpleNamespace(create_booking_code=lambda legs:calls.append(legs) or {'shareCode':'MOCK-PRIVATE'}))
+        server=ThreadingHTTPServer(('127.0.0.1',0),BaseHTTPRequestHandler);server.RequestHandlerClass=handler(c,server.server_port)
+        th=threading.Thread(target=server.serve_forever,daemon=True); th.start()
+        module=__import__(__name__)
+        def post(path,fields,headers=None):
+            with closing(HTTPConnection('127.0.0.1',server.server_port,timeout=5)) as h:
+                h.request('POST',path,urlencode(fields),headers or {'Content-Type':'application/x-www-form-urlencoded'}); r=h.getresponse(); return r.status,r.read().decode()
+        try:
+            with patch.object(module,'dependencies',return_value=deps), patch.object(module,'fingerprints',return_value=('test',)), patch.object(module,'private_snapshot',return_value=sample) as snap, patch.object(module,'private_live_identity',return_value=key), patch.object(lr,'trial_hashes',return_value=sample['sources']):
+                with closing(HTTPConnection('127.0.0.1',server.server_port,timeout=5)) as h:
+                    h.request('GET','/expanded'); r=h.getresponse(); assert r.status==200 and 'Preview expanded fixtures' in r.read().decode()
+                assert post('/expanded-preview',{'token':c.token},{'Content-Type':'application/x-www-form-urlencoded','Origin':'http://evil.example'})[0]==403
+                assert post('/expanded-preview',{'token':'bad'})[0]==409 and not calls
+                status,body=post('/expanded-preview',{'token':c.token}); assert status==200 and 'A &lt;club&gt;' in body and 'value="home_win"' in body and 'value="over15"' not in body
+                payload=dict(form,token=c.token,review=c.private_review['id'])
+                bad_payload=dict(payload,proof0='invalid reference')
+                status,body=post('/expanded-review',bad_payload)
+                assert status==409 and 'Review incomplete:' in body and 'value="home_win" selected' in body and 'value="invalid reference"' in body and not calls
+                assert c.private_review['id']!=payload['review'] and c.private_review['stage']=='choose'
+                # The old token cannot be replayed, but the corrected form can proceed.
+                assert post('/expanded-review',payload)[0]==409 and not calls
+                payload['review']=c.private_review['id']; payload['proof0']=''
+                status,body=post('/expanded-review',dict(payload,confirm='no'))
+                assert status==409 and 'value="home_win" selected' in body and not calls
+                payload['review']=c.private_review['id']
+                status,body=post('/expanded-review',payload)
+                assert status==200 and 'Manually checked — no link supplied' in body and not calls
+                share=dict(token=c.token,review=c.private_review['id'],confirm='yes')
+                raw['markets'][0]['outcomes'][0]['odds']='1.7'; assert post('/expanded-share',share)[0]==409 and not calls
+                raw['markets'][0]['outcomes'][0]['odds']='1.6'
+                assert post('/expanded-preview',{'token':c.token})[0]==200; payload['review']=c.private_review['id']; assert post('/expanded-review',payload)[0]==200
+                share['review']=c.private_review['id']; status,body=post('/expanded-share',share); assert status==200 and 'MOCK-PRIVATE' in body and len(calls)==1
+                assert post('/expanded-share',share)[0]==409 and len(calls)==1
+            assert sha256(c.db.read_bytes()).digest()==old_hash
+        finally: server.shutdown();server.server_close();th.join()
+    print('Private expansion tests passed: optional identity reference, mandatory identity attestation, corrected review with preserved selections and rotated token, exact markets, duplicates, stale/changed review, HTTP and origin checks, live-price rejection, one mocked share, database unchanged.')
+
+
+def self_test():
+    import copy
+    from tempfile import TemporaryDirectory
+    from http.client import HTTPConnection
+    from urllib.parse import urlencode
+    from unittest.mock import patch
+    import threading
+    now=datetime(2026,12,14,12,tzinfo=UTC); start=(now+timedelta(hours=2)).isoformat()
+    raw={'eventId':'e','markets':[dict(id='18',specifier='total=1.5',desc='Over/Under',status=0,banned=False,outcomes=[dict(id='12',desc='Over 1.5',odds='1.5',isActive=1),dict(id='13',desc='Under 1.5',odds='2.5',isActive=1)])]}
+    d=SimpleNamespace(normalize=SimpleNamespace(normalize=lambda x:dict(event_id='e',home='A',away='B',competition='League',kickoff=start,status='not start',is_prematch=True,raw='raw')),identity=lambda x:'League')
+    leg=dict(event_id='e',home_team='A',away_team='B',competition='League',competition_key='League',kickoff_utc=start,market='over15',selection='Over 1.5',probability=.75,odds=1.5,prices={'Over 1.5':1.5,'Under 1.5':2.5})
+    assert validate_live([leg],[raw],d,now)
+    def rejects(fn):
+        try: fn()
+        except ValueError: return
+        raise AssertionError('Unsafe state accepted')
+    for field,value in [('status',2),('banned',True)]:
+        x=copy.deepcopy(raw); x['markets'][0][field]=value; rejects(lambda:validate_live([leg],[x],d,now))
+    for field,value in [('odds','1.6'),('id','99'),('isActive',0)]:
+        x=copy.deepcopy(raw); x['markets'][0]['outcomes'][0][field]=value; rejects(lambda:validate_live([leg],[x],d,now))
+    rejects(lambda:validate_live([leg],[],d,now)); rejects(lambda:validate_live([leg],[raw],d,now+timedelta(hours=3)))
+    rejects(lambda:validate_live([leg,leg],[raw],d,now))
+    with TemporaryDirectory() as t:
+        root=Path(t); (root/'data').mkdir(); c=v3.Centre(root)
+        with closing(sqlite3.connect(c.db)) as db:
+            db.executescript('CREATE TABLE team_matches(id); CREATE TABLE predictions_log(id); CREATE TABLE odds(event_id,market,selection,odds,captured_at);'); import paper_predictions as paper; db.execute(paper.SCHEMA); db.executemany('INSERT INTO odds VALUES(?,?,?,?,?)',[('e','Over/Under',k,v,now.isoformat()) for k,v in leg['prices'].items()]); db.commit()
+            assert market_prices(db,'e','over15',now,30)==leg['prices']; assert market_prices(db,'e','over15',now+timedelta(minutes=31),30) is None
+        assert 'Preview predictions' in page(c)
+        s=ThreadingHTTPServer(('127.0.0.1',0),BaseHTTPRequestHandler); s.RequestHandlerClass=handler(c,s.server_port); th=threading.Thread(target=s.serve_forever,daemon=True); th.start()
+        try:
+            with closing(HTTPConnection('127.0.0.1',s.server_port,timeout=3)) as h:
+                h.request('GET','/predictions'); r=h.getresponse(); assert r.status==200; r.read()
+            with closing(HTTPConnection('127.0.0.1',s.server_port,timeout=3)) as h:
+                h.request('POST','/prediction-share','token=bad',{'Origin':'http://evil.example','Content-Type':'application/x-www-form-urlencoded'}); r=h.getresponse(); assert r.status==403; r.read()
+            # Full simulated POST flow with the real HTTP handler; no external calls.
+            calls=[]
+            live=copy.deepcopy(raw)
+            d.client=lambda:SimpleNamespace(upcoming=lambda:[live])
+            d.booking=SimpleNamespace(create_booking_code=lambda legs: calls.append(legs) or {'shareCode':'SYNTHETIC'})
+            start_live=(utc()+timedelta(hours=2)).isoformat()
+            live_leg=dict(leg,kickoff_utc=start_live)
+            d.normalize.normalize=lambda x:dict(event_id='e',home='A',away='B',competition='League',kickoff=start_live,status='not start',is_prematch=True,raw='raw')
+            def post(path,fields,headers=None):
+                with closing(HTTPConnection('127.0.0.1',s.server_port,timeout=3)) as h:
+                    h.request('POST',path,urlencode(fields),headers if headers is not None else {'Origin':f'http://127.0.0.1:{s.server_port}','Content-Type':'application/x-www-form-urlencoded'}); r=h.getresponse(); return r.status,r.read().decode()
+            # Exercise the inherited operations endpoint against a real temporary DB.
+            # Extract the actual hidden token emitted by GET /, not a guessed value.
+            from html.parser import HTMLParser
+            class TokenParser(HTMLParser):
+                token=None
+                def handle_starttag(self,tag,attrs):
+                    a=dict(attrs)
+                    if tag=='input' and a.get('name')=='token': self.token=a.get('value')
+            with closing(HTTPConnection('127.0.0.1',s.server_port,timeout=3)) as h:
+                h.request('GET','/'); r=h.getresponse(); assert r.status==200
+                parser=TokenParser(); parser.feed(r.read().decode()); assert parser.token==c.token
+            ct={'Content-Type':'application/x-www-form-urlencoded'}
+            no_metadata=ct.copy()
+            privacy=dict(ct,Origin='null')
+            browser_none=dict(privacy,**{'Sec-Fetch-Site':'none'})
+            same_site=dict(privacy,**{'Sec-Fetch-Site':'same-site'})
+            contexts=(no_metadata,privacy,browser_none,same_site)
+            original=sha256(c.db.read_bytes()).digest()
+            for hdr in contexts:
+                fields_health=dict(token=parser.token,action='health',confirm='yes',theme='light')
+                assert post('/action',dict(fields_health,token='bad'),hdr)[0]==403
+                assert post('/action',dict(fields_health,confirm='no'),hdr)[0]==403
+                assert post('/connection-check',dict(token='bad'),hdr)[0]==403
+                status,body=post('/connection-check',dict(token=parser.token),hdr); assert status==200 and 'Connection test PASSED' in body
+                assert post('/action',fields_health,hdr)[0]==303
+                c.wait(); assert c.snapshot()['status']=='complete' and 'Integrity: ok' in c.read_log(c.snapshot()['log'])
+            for hdr in (dict(ct,Origin='http://evil.example'),dict(ct,Referer='http://evil.example/'),dict(ct,Host='evil.example'),dict(ct,**{'Sec-Fetch-Site':'cross-site'})):
+                assert post('/action',fields_health,hdr)[0]==403
+                assert post('/connection-check',dict(token=parser.token),hdr)[0]==403
+            assert sha256(c.db.read_bytes()).digest()==original
+            module=__import__(__name__)
+            with patch.object(module,'dependencies',return_value=d), patch.object(module,'fingerprints',return_value=('hash',)), patch.object(module,'preview',return_value=([live_leg],'test')):
+                fields=dict(token=c.token,mode='over15',day='all')
+                same={'Origin':'null','Sec-Fetch-Site':'same-origin','Content-Type':'application/x-www-form-urlencoded'}
+                assert post('/prediction-preview',fields,dict(same,**{'Sec-Fetch-Site':'cross-site'}))[0]==403
+                assert post('/prediction-preview',fields,dict(same,Origin='http://evil.example'))[0]==403
+                assert post('/prediction-preview',fields,dict(same,Referer='http://evil.example/'))[0]==403
+                assert post('/prediction-preview',dict(fields,token='bad'),same)[0]==409 and not calls
+                for hdr in contexts:
+                    assert post('/prediction-preview',dict(fields,token='bad'),hdr)[0]==409 and not calls
+                    assert post('/prediction-preview',fields,hdr)[0]==200 and not calls
+                assert post('/prediction-preview',fields,same)[0]==200 and not calls
+                assert post('/prediction-preview',fields,{'Sec-Fetch-Site':'same-origin','Content-Type':'application/x-www-form-urlencoded'})[0]==200 and not calls
+                assert post('/prediction-preview',fields)[0]==200 and not calls
+                payload=dict(token=c.token,review=c.review['id'],confirm='no')
+                assert post('/prediction-share',payload)[0]==409 and not calls
+                payload['confirm']='yes'
+                live['markets'][0]['outcomes'][0]['odds']='1.6'
+                assert post('/prediction-share',payload)[0]==409 and not calls
+                live['markets'][0]['outcomes'][0]['odds']='1.5'
+                assert post('/prediction-preview',dict(token=c.token,mode='over15',day='all'))[0]==200
+                payload['review']=c.review['id']
+                status,body=post('/prediction-share',payload); assert status==200 and 'SYNTHETIC' in body and len(calls)==1
+                assert post('/prediction-share',payload)[0]==409 and len(calls)==1
+        finally: s.shutdown(); s.server_close(); th.join()
+    print('REPAIR 3 passed: actual GET form token, inherited health POST, diagnostic POST, missing/null browser headers, explicit foreign context rejected, invalid tokens and confirmations rejected, database unchanged.')
+    print('V4 tests passed: active complete market, price and outcome ID changes, missing/duplicate fixtures, kickoff, stale price, local HTTP, cross-origin rejection, confirmation, changed-price rejection and single-use mocked submission. No provider calls.')
+
+def draw_self_test():
+    from tempfile import TemporaryDirectory
+    from http.client import HTTPConnection
+    import threading
+    from unittest.mock import patch
+    # Draw formula and eligibility: balanced 1-1 history, strict venue evidence.
+    hist=DrawHistory()
+    assert hist.predict('A','B') is None
+    for i in range(60):
+        hist.add('A','B',1,1) if i%2 else hist.add('B','A',1,1)
+    p=hist.predict('A','B')
+    assert p and abs(p['lh']-1)<1e-12 and abs(p['la']-1)<1e-12 and 0<p['raw']<.85
+    assert hist.predict('A','unknown') is None
+    # Calibration must be fit only on earlier samples; no selected sample means N/A.
+    assert draw_calibrate([(0.3,0.3,1)]*400) is None
+    sample=[(.3,.3,i%2) for i in range(500)]
+    offset=draw_calibrate(sample)
+    assert offset is not None and .49<draw_adjust(.3,offset)<.50
+    empty=draw_metrics(sample,0)
+    assert empty['selected']==0 and empty['hit_rate'] is None and empty['lower'] is None
+    assert not draw_screen(empty,offset)
+    assert not draw_screen(draw_metrics([(.99,.3,1)]*99,0),0)
+    assert draw_screen(draw_metrics([(.99,.3,1)]*100,0),0)
+    assert not draw_screen(draw_metrics([(.99,.3,1)]*100,0),None)
+    # Last day score changes cannot alter that day's predictions or calibration.
+    start=date(2024,7,1); cutoff=date(2026,7,4)
+    rows=[]
+    for i in range((cutoff-start).days):
+        day=start+timedelta(days=i)
+        rows.append((day,'Example','A' if i%2 else 'B','B' if i%2 else 'A',i%4,1))
+        rows.append((day,'Example','C' if i%2 else 'D','D' if i%2 else 'C',i%3,1))
+    histories,fit,metrics=draw_walk(rows,cutoff)
+    assert fit is not None and metrics['n']==6 and metrics['dev']>=400
+    changed=rows[:-2]+[(*r[:4],9,9) for r in rows[-2:]]
+    _,fit2,m2=draw_walk(changed,cutoff)
+    assert fit==fit2 and metrics['mean']==m2['mean']
+    try: draw_walk(rows,cutoff-timedelta(days=1))
+    except ValueError: pass
+    else: raise AssertionError('Future history not rejected')
+    with TemporaryDirectory() as t:
+        root=Path(t); (root/'data').mkdir(); c=v3.Centre(root); now=datetime(2026,7,4,12,tzinfo=UTC)
+        with closing(sqlite3.connect(c.db)) as db:
+            db.executescript('CREATE TABLE fixtures(event_id TEXT PRIMARY KEY,competition,home_team,away_team,kickoff_utc,raw_json,updated_at,status);')
+            fresh=now.isoformat(); future=(now+timedelta(hours=2)).isoformat(); stale=(now-timedelta(days=1)).isoformat(); past=(now-timedelta(hours=1)).isoformat()
+            db.executemany('INSERT INTO fixtures VALUES(?,?,?,?,?,?,?,?)',[
+                ('1','Example','A <club>','B',future,'Example',fresh,'not start'),
+                ('2','Example','A','B',future,'Example',stale,'not start'),
+                ('3','Example','A','B',past,'Example',fresh,'not start'),
+                ('4','Other','A','B',future,'Other',fresh,'not start'),
+                ('5','Example','A','Unknown',future,'Example',fresh,'not start')])
+            db.commit()
+        original=sha256(c.db.read_bytes()).digest()
+        def canonical(league,name): return 'A' if name=='A <club>' else name
+        def load(con,canonical,supported,cutoff): return rows,{}
+        model=SimpleNamespace(MODEL_VERSION='hybrid_v2',COUNTRY_LEAGUES={'Country':{'division':'Example'}},canonical_history_team=canonical,resolve_team=lambda x:x,fixture_history_competition=lambda x:x,_load_prior_rows=load)
+        data=draw_snapshot(c.db,now,model)
+        assert data['counts']=={'unsupported':1,'insufficient history':1,'modelled':1}
+        assert len(data['items'])==1 and not data['items'][0]['qualified']
+        body=draw_page(c,data)
+        assert 'A &lt;club&gt;' in body and 'No qualifying draw predictions' in body
+        assert 'N/A' in body and '85% target not validated' in body
+        styled=professional_layout(body,'/draws','','dark')
+        assert 'pro dark pro-draws' in styled and 'href="/draws" class="active"' in styled
+        assert '<form' not in styled and 'Analysis unavailable' in draw_page(c,error='<error>')
+        server=ThreadingHTTPServer(('127.0.0.1',0),BaseHTTPRequestHandler);server.RequestHandlerClass=handler(c,server.server_port)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            with patch(__name__+'.draw_snapshot',return_value=data):
+                with closing(HTTPConnection('127.0.0.1',server.server_port,timeout=5)) as h:
+                    h.request('GET','/draws?theme=dark'); res=h.getresponse(); html=res.read().decode()
+                    assert res.status==200 and 'pro dark pro-draws' in html and 'No qualifying draw predictions' in html
+                    assert 'frame-ancestors' in res.getheader('Content-Security-Policy','')
+                with closing(HTTPConnection('127.0.0.1',server.server_port,timeout=5)) as h:
+                    h.request('GET','/draws',headers={'Host':'evil.example'}); res=h.getresponse(); res.read()
+                    assert res.status==403
+            assert sha256(c.db.read_bytes()).digest()==original
+        finally: server.shutdown();server.server_close();thread.join()
+    print('Draw engine tests passed: formula, evidence gates, calibration isolation, same-day scores, future cutoff, abstention, minimum sample, lower-bound gate, fresh fixtures, escaped HTML, sidebar, actual HTTP and read-only database.')
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__); g=p.add_mutually_exclusive_group(required=True); g.add_argument('--self-test',action='store_true'); g.add_argument('--serve',action='store_true'); p.add_argument('--port',type=int,default=8770); a=p.parse_args()
+    if a.self_test: self_test(); private_self_test(); professional_self_test(); draw_self_test()
+    else:
+        require(1024<=a.port<=65535,'Invalid port'); c=v3.Centre(ROOT)
+        print('Dashboard source: '+str(Path(__file__).resolve())+'\nV3 dependency: '+str(Path(v3.__file__).resolve()),flush=True)
+        c.startup_hashes=fingerprints(ROOT); dependencies(); require(c.startup_hashes==fingerprints(ROOT),'Source changed during startup')
+        with ThreadingHTTPServer(('127.0.0.1',a.port),handler(c,a.port)) as s:
+            print(f'Control Centre {REPAIR_VERSION}: http://127.0.0.1:{a.port}/ | Ctrl+C to stop',flush=True)
+            try: s.serve_forever()
+            except KeyboardInterrupt: pass
+        c.wait()
