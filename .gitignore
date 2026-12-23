@@ -40,3 +40,5 @@ node_modules/
 # Operating system files
 Thumbs.db
 .DS_Store
+football_engine_source.zip
+football_cloud_seed*.zip
