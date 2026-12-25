@@ -1,0 +1,74 @@
+name: Football Research - automatic refresh
+
+on:
+  workflow_dispatch:
+  schedule:
+    # UTC: 00:17, 06:17, 12:17, 18:17
+    # Nigeria (WAT): 01:17, 07:17, 13:17, 19:17
+    - cron: '17 */6 * * *'
+
+permissions: {}
+
+concurrency:
+  group: football-cloud-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.event_name == 'workflow_dispatch' || vars.AUTO_REFRESH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    env:
+      ENGINE_GATEWAY_KEY: ${{ secrets.ENGINE_GATEWAY_KEY }}
+      ENGINE_URL: https://football-research-engine.onrender.com
+    steps:
+      - name: Collect fixtures, refresh results and grade paper forecasts
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${ENGINE_GATEWAY_KEY:-}" ]]; then
+            echo "Missing Actions repository secret ENGINE_GATEWAY_KEY."
+            exit 1
+          fi
+          body="$(mktemp)"
+          trap 'rm -f "$body"' EXIT
+
+          # Wake the service only as part of actual scheduled collection.
+          ready=false
+          for attempt in 1 2 3 4; do
+            if http="$(curl --silent --show-error --connect-timeout 20 --max-time 75 --output "$body" --write-out '%{http_code}' "$ENGINE_URL/__cloud_health")"; then
+              if [[ "$http" == 200 ]] && grep -Fxq 'Gateway process running' "$body"; then
+                ready=true
+                break
+              fi
+            fi
+            echo "Backend not ready (attempt $attempt/4)."
+            sleep 10
+          done
+          if [[ "$ready" != true ]]; then
+            echo "Backend unavailable; no collection attempted."
+            exit 1
+          fi
+
+          # Send the privileged secret only to the exact configured HTTPS origin.
+          # No redirects and no blind retries on ambiguous write outcomes.
+          if ! http="$(curl --silent --show-error --connect-timeout 20 --max-time 360 \
+                    --request POST --header 'Content-Length: 0' \
+                    --header "X-Engine-Gateway-Key: $ENGINE_GATEWAY_KEY" \
+                    --output "$body" --write-out '%{http_code}' "$ENGINE_URL/cloud-cycle")"; then
+            echo "Collection completion not confirmed; check Render logs before retrying."
+            exit 1
+          fi
+
+          if [[ "$http" != 200 ]]; then
+            echo "Collection not confirmed (HTTP $http). Check Render logs."
+            exit 1
+          fi
+
+          if ! grep -Exq 'Cloud cycle committed to Neon\. Updated files: [0-9]+' "$body"; then
+            echo "Unexpected backend response; durable completion not confirmed."
+            exit 1
+          fi
+          cat "$body"
+          printf '\n'
+          echo 'Scheduled collection and research cycle confirmed by backend.'
