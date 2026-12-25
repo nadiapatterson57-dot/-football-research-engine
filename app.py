@@ -1,1 +1,30 @@
-from football_cloud import app
+import os
+import football_cloud as cloud
+
+
+def app(environ, start_response):
+    origin = os.getenv("PUBLIC_ORIGIN", "").rstrip("/")
+    backend = os.getenv("ENGINE_BACKEND_URL", "").rstrip("/")
+    username = os.getenv("DASHBOARD_USERNAME", "")
+    password = os.getenv("DASHBOARD_PASSWORD", "")
+    key = os.getenv("ENGINE_GATEWAY_KEY", "")
+
+    checks = {
+        "PUBLIC_ORIGIN": cloud.valid_origin(origin),
+        "ENGINE_BACKEND_URL": cloud.valid_origin(backend),
+        "DASHBOARD_USERNAME": bool(username) and ":" not in username,
+        "DASHBOARD_PASSWORD": cloud.good_secret(password),
+        "ENGINE_GATEWAY_KEY": cloud.good_secret(key),
+        "Different URLs": origin != backend,
+        "Different passwords": password != key,
+    }
+
+    print("CLOUD CONFIGURATION DIAGNOSTICS", flush=True)
+
+    for name, valid in checks.items():
+        print(
+            f"{name}: {'PASS' if valid else 'FAIL'}",
+            flush=True
+        )
+
+    return cloud.app(environ, start_response)
