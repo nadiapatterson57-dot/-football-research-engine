@@ -37,3 +37,8 @@ app = _fr_mobile_wrap(app)
 # Football Research cloud controls V12
 from football_cloud_controls_v12 import wrap_app as _fr_cloud_controls
 app = _fr_cloud_controls(app)
+
+
+# Football Research V13 remembered sessions and fast home
+from football_cloud_session_v13 import wrap_app as _fr_session_wrap
+app = _fr_session_wrap(app)
