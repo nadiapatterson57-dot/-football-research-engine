@@ -47,3 +47,8 @@ app = _fr_session_wrap(app)
 # Football Research V14 collection controls
 from football_cloud_market_v14 import configure_controls as _fr_markets_v14
 _fr_markets_v14()
+
+
+# Football Research V16 mixed-market paper preview
+from football_cloud_mixed_v16 import configure_frontend as _fr_mixed_v16
+_fr_mixed_v16()
