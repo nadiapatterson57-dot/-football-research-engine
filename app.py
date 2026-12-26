@@ -57,3 +57,8 @@ _fr_mixed_v16()
 # Football Research V18 refresh controls
 from football_cloud_refresh_v18 import configure_frontend as _fr_refresh_v18
 _fr_refresh_v18()
+
+
+# Football Research V21 multi-market paper operations
+from football_cloud_multimarket_v21 import configure_frontend as _fr_multimarket_v21
+_fr_multimarket_v21()

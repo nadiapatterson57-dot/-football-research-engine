@@ -25,7 +25,7 @@ jobs:
   refresh:
     if: github.event_name == 'workflow_dispatch' || vars.AUTO_REFRESH_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 29
+    timeout-minutes: 35
     env:
       ENGINE_GATEWAY_KEY: ${{ secrets.ENGINE_GATEWAY_KEY }}
       ENGINE_URL: https://football-research-engine.onrender.com
@@ -67,13 +67,18 @@ jobs:
             printf '\n'
           }
           if [[ "$RUN_MODE" == fixtures-only ]]; then
-            run_job fixtures || failed=1
+            if run_job fixtures; then
+              run_job record-mixed || failed=1
+            else
+              failed=1
+            fi
             exit "$failed"
           fi
           run_job results || failed=1
           if [[ "$RUN_MODE" == all ]]; then
             run_job history || failed=1
             if run_job fixtures; then
+              run_job record-mixed || failed=1
               run_job record-v3 || failed=1
               run_job record-v4 || failed=1
             else
@@ -82,5 +87,6 @@ jobs:
             fi
             run_job grade-v3 || failed=1
             run_job grade-v4 || failed=1
+            run_job grade-mixed || failed=1
           fi
           exit "$failed"
