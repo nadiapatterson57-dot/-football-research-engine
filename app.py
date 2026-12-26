@@ -28,3 +28,7 @@ def app(environ, start_response):
         )
 
     return cloud.app(environ, start_response)
+
+# Football Research mobile presentation V11
+from football_mobile_ui import wrap_app as _fr_mobile_wrap
+app = _fr_mobile_wrap(app)
