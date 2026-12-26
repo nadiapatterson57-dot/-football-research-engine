@@ -60,5 +60,15 @@ _fr_refresh_v18()
 
 
 # Football Research V21 multi-market paper operations
-from football_cloud_multimarket_v21 import configure_frontend as _fr_multimarket_v21
-_fr_multimarket_v21()
+from football_cloud_controls_v12 import JOBS as _fr_v21_jobs
+
+_fr_v21_jobs.update({
+    "record-mixed": (
+        "Record multi-market forecasts",
+        "Freeze first pre-kickoff model probabilities."
+    ),
+    "grade-mixed": (
+        "Grade multi-market forecasts",
+        "Grade saved forecasts using verified match results."
+    ),
+})
