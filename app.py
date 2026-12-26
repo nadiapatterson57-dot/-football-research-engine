@@ -42,3 +42,8 @@ app = _fr_cloud_controls(app)
 # Football Research V13 remembered sessions and fast home
 from football_cloud_session_v13 import wrap_app as _fr_session_wrap
 app = _fr_session_wrap(app)
+
+
+# Football Research V14 collection controls
+from football_cloud_market_v14 import configure_controls as _fr_markets_v14
+_fr_markets_v14()
