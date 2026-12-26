@@ -32,3 +32,8 @@ def app(environ, start_response):
 # Football Research mobile presentation V11
 from football_mobile_ui import wrap_app as _fr_mobile_wrap
 app = _fr_mobile_wrap(app)
+
+
+# Football Research cloud controls V12
+from football_cloud_controls_v12 import wrap_app as _fr_cloud_controls
+app = _fr_cloud_controls(app)
